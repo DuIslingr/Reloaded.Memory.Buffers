@@ -219,7 +219,15 @@ unsafe fn init_locatorheader_standard() -> Result<*mut LocatorHeader, &'static s
 
     // Otherwise, we got a new MMF going, keep it alive forever.
     let header = mmf.data() as *mut LocatorHeader;
-    (*header).initialize(mmf.length());
+
+    // Code buffers can only go after the header if the mapping is executable. (On macOS on Apple
+    // Silicon the space after it holds more headers instead.)
+    let length = if mmf.executable() || cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        mmf.length()
+    } else {
+        crate::structs::internal::locator_header::LENGTH
+    };
+    (*header).initialize(length);
     MMF = Some(mmf);
     LOCATOR_HEADER_ADDRESS.store(header, Ordering::Release);
 

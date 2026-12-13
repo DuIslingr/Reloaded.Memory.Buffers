@@ -48,6 +48,8 @@ pub struct UnixMemoryMappedFile {
     pub data: *mut u8,
     pub length: usize,
     pub file_path: CString,
+    /// True if the mapping could be made executable, so code can be written past the header.
+    pub executable: bool,
 }
 
 impl UnixMemoryMappedFile {
@@ -71,12 +73,13 @@ impl UnixMemoryMappedFile {
         drop(directory_lock);
 
         match unsafe { map_file(file_descriptor, length) } {
-            Ok(data) => Ok(UnixMemoryMappedFile {
+            Ok((data, executable)) => Ok(UnixMemoryMappedFile {
                 file_descriptor,
                 already_existed,
                 data,
                 length,
                 file_path,
+                executable,
             }),
             Err(error) => {
                 // Release what was opened, and remove the file if we created it, so it is not left
@@ -194,7 +197,11 @@ unsafe fn is_owned_by_us(fd: c_int, file_type: libc::mode_t) -> bool {
 }
 
 /// Maps `length` bytes of the file, first growing it to that length if needed.
-unsafe fn map_file(fd: c_int, length: usize) -> Result<*mut u8, &'static str> {
+///
+/// Returns the mapping and whether it is executable. It is mapped read/write/execute so that the
+/// space after the header can hold code buffers; where that is not allowed (e.g. `/tmp` mounted
+/// `noexec`), it is mapped read/write and the caller must keep code out of it.
+unsafe fn map_file(fd: c_int, length: usize) -> Result<(*mut u8, bool), &'static str> {
     // A creator that has not resized the file yet leaves it shorter than the mapping, and touching
     // a mapped page past the end of the file raises SIGBUS. Resizing to the same length is harmless
     // for both sides.
@@ -207,6 +214,24 @@ unsafe fn map_file(fd: c_int, length: usize) -> Result<*mut u8, &'static str> {
         && ftruncate(fd, length as off_t) != 0
     {
         return Err("Failed to resize the shared memory file.");
+    }
+
+    // macOS on Apple Silicon enforces W^X, so the header there is never mapped executable and the
+    // space after it holds more headers instead of buffers.
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let data = mmap(
+            null_mut::<c_void>(),
+            length,
+            PROT_READ | PROT_WRITE | libc::PROT_EXEC,
+            MAP_SHARED,
+            fd,
+            0,
+        );
+
+        if data != libc::MAP_FAILED {
+            return Ok((data as *mut u8, true));
+        }
     }
 
     let data = mmap(
@@ -222,7 +247,7 @@ unsafe fn map_file(fd: c_int, length: usize) -> Result<*mut u8, &'static str> {
         return Err("Failed to mmap shared memory file.");
     }
 
-    Ok(data as *mut u8)
+    Ok((data as *mut u8, false))
 }
 
 /// Creates the per-user directory (mode 0700) if needed and makes sure it belongs to the current
@@ -308,6 +333,9 @@ impl MemoryMappedFile for UnixMemoryMappedFile {
     }
     fn length(&self) -> usize {
         self.length
+    }
+    fn executable(&self) -> bool {
+        self.executable
     }
 }
 
@@ -468,6 +496,29 @@ mod tests {
         // Reading past the end of the file would raise SIGBUS.
         unsafe { assert_eq!(*mmf.data.add(length - 1), 0) };
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn executable_flag_matches_the_mapping() {
+        let name = test_file_name("executable_flag_matches_the_mapping");
+        let mmf = UnixMemoryMappedFile::new(&name, 4096).unwrap();
+
+        let address = mmf.data as usize;
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let line = maps
+            .lines()
+            .find(|line| {
+                let (range, _) = line.split_once(' ').unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let start = usize::from_str_radix(start, 16).unwrap();
+                let end = usize::from_str_radix(end, 16).unwrap();
+                (start..end).contains(&address)
+            })
+            .unwrap();
+
+        let permissions = line.split(' ').nth(1).unwrap();
+        assert_eq!(permissions.as_bytes()[2] == b'x', mmf.executable);
     }
 
     #[test]

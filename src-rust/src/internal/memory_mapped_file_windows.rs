@@ -92,6 +92,10 @@ impl MemoryMappedFile for WindowsMemoryMappedFile {
     fn length(&self) -> usize {
         self.length
     }
+    fn executable(&self) -> bool {
+        // PAGE_EXECUTE_READWRITE mapping; the creator's view adds FILE_MAP_EXECUTE.
+        true
+    }
 }
 
 #[cfg(test)]
