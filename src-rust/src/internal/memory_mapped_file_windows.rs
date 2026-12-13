@@ -148,8 +148,9 @@ mod tests {
 
     #[test]
     fn test_windows_memory_mapped_file_data() {
+        // Its own name, so it can't open the creation test's mapping when tests run in parallel.
         let file_name = format!(
-            "/Reloaded.Memory.Buffers.MemoryBuffer.Test, PID {}",
+            "/Reloaded.Memory.Buffers.MemoryBuffer.DataTest, PID {}",
             get_sys_info().this_process_id
         );
 
