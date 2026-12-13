@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Reloaded.Memory.Buffers.Exceptions;
 using Reloaded.Memory.Buffers.Native;
 using Reloaded.Memory.Buffers.Structs.Internal;
@@ -14,6 +15,7 @@ internal static unsafe partial class LocatorHeaderFinder
     private static nint s_locatorHeaderAddress;
     private static IMemoryMappedFile? s_mmf;
     private static object _lock = new();
+    private const int InitialisationTimeoutMs = 5000;
 
     /// <summary>
     ///     Retrieves the address of the first locator.
@@ -54,20 +56,50 @@ internal static unsafe partial class LocatorHeaderFinder
             LocatorHeader* header;
             if (mmf.AlreadyExisted)
             {
-                header = ((LocatorHeader*)mmf.Data)->ThisAddress;
+                try { header = WaitForInitialisedHeader((LocatorHeader*)mmf.Data); }
+                finally { mmf.Dispose(); }
+
                 reason = FindReason.PreviouslyExisted;
-                mmf.Dispose();
                 Volatile.Write(ref s_locatorHeaderAddress, (nint)header);
                 return header;
             }
 
-            Cleanup();
             s_mmf = mmf;
             header = (LocatorHeader*)mmf.Data;
             header->Initialize(mmf.Length);
             reason = FindReason.Created;
             Volatile.Write(ref s_locatorHeaderAddress, (nint)header);
+
+            // Initialise first: other instances wait on the header while this runs.
+            Cleanup();
             return header;
+        }
+    }
+
+    /// <summary>
+    ///     Waits for the library instance that created the shared mapping to finish initialising it.
+    /// </summary>
+    /// <param name="mapped">Our own view of the shared header.</param>
+    /// <returns>The address of the header in the creator's view.</returns>
+    /// <exception cref="InvalidOperationException">The creator did not finish in time.</exception>
+    /// <remarks>
+    ///     The mapping starts zeroed and <see cref="LocatorHeader.Initialize" /> writes ThisAddress last,
+    ///     so a non-zero ThisAddress means the header is ready.
+    /// </remarks>
+    private static LocatorHeader* WaitForInitialisedHeader(LocatorHeader* mapped)
+    {
+        var spinner = new SpinWait();
+        var timer = Stopwatch.StartNew();
+        while (true)
+        {
+            var address = LocatorHeader.ReadThisAddress(mapped);
+            if (address != null)
+                return address;
+
+            if (timer.ElapsedMilliseconds > InitialisationTimeoutMs)
+                throw new InvalidOperationException("Timed out waiting for another instance of Reloaded.Memory.Buffers to initialise the shared buffer locator.");
+
+            spinner.SpinOnce();
         }
     }
 
