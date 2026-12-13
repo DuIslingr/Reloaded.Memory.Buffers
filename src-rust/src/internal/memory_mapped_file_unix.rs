@@ -446,19 +446,20 @@ mod tests {
                 let opened = opened.clone();
                 std::thread::spawn(move || {
                     start.wait();
-                    let mmf = UnixMemoryMappedFile::new(&name, 4096).unwrap();
+                    let mmf = UnixMemoryMappedFile::new(&name, 4096);
 
                     // Keep every mapping alive until all are open, so the creator does not remove
-                    // the file early.
+                    // the file early. Wait even if opening failed, so the other workers don't block
+                    // forever and the error is reported below.
                     opened.wait();
-                    !mmf.already_existed
+                    mmf.map(|mmf| !mmf.already_existed)
                 })
             })
             .collect();
 
         let creators = threads
             .into_iter()
-            .map(|x| x.join().unwrap())
+            .map(|x| x.join().unwrap().unwrap())
             .filter(|&created| created)
             .count();
         assert_eq!(creators, 1);
