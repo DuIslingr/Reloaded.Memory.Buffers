@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using FluentAssertions;
 using Reloaded.Memory.Buffers.Internal;
 using Reloaded.Memory.Buffers.Structs.Params;
@@ -80,5 +81,24 @@ public class BufferTests
 
         var offset = Math.Abs((long)(item.Item->BaseAddress - baseAddress));
         offset.Should().BeLessThan(int.MaxValue);
+    }
+
+    [Fact]
+    public void PrivateAllocation_FailedConstructor_ShouldNotCrashFinalizer()
+    {
+        // An unstarted Process has no Id, so the constructor throws.
+        CreateWithUnstartedProcess().Should().BeOfType<InvalidOperationException>();
+
+        // The finaliser of the half-built instance must not throw (that would end the test host).
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Exception? CreateWithUnstartedProcess()
+    {
+        try { _ = new Reloaded.Memory.Buffers.Structs.PrivateAllocation(0, 0, new Process()); }
+        catch (Exception e) { return e; }
+        return null;
     }
 }

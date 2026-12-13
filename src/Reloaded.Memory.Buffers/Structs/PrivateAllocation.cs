@@ -24,7 +24,7 @@ public class PrivateAllocation : IDisposable
     public uint Size { get; }
 
     private bool _isDisposed;
-    private readonly Action _free;
+    private readonly Action? _free;
 
     /// <summary>
     ///     Creates a private allocation returned to user upon allocating a region of memory.
@@ -34,6 +34,9 @@ public class PrivateAllocation : IDisposable
     /// <param name="process"></param>
     public PrivateAllocation(nuint baseAddress, nuint size, Process process)
     {
+        if (process == null)
+            throw new ArgumentNullException(nameof(process));
+
         BaseAddress = baseAddress;
         Size = (uint)size;
         _free = GetDisposeMethod(process);
@@ -55,7 +58,8 @@ public class PrivateAllocation : IDisposable
         if (_isDisposed)
             return;
 
-        _free.Invoke();
+        // Null if the constructor threw; the finaliser still runs for such an instance.
+        _free?.Invoke();
         _isDisposed = true;
     }
 
