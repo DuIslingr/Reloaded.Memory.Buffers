@@ -16,7 +16,7 @@ use {
 #[cfg(not(feature = "all_private"))]
 use {
     super::memory_mapped_file_unix::base_dir,
-    crate::internal::memory_mapped_file_unix::UnixMemoryMappedFile, errno::errno, libc::kill,
+    crate::internal::memory_mapped_file_unix::{is_abandoned, DirectoryLock, UnixMemoryMappedFile},
 };
 
 #[cfg(target_os = "windows")]
@@ -124,7 +124,11 @@ impl LocatorHeaderFinder {
         Self::cleanup_directory(&base_dir());
     }
 
-    /// Removes locator files in `directory` whose process is no longer running.
+    /// Removes locator files in `directory` that no library instance holds open any more, i.e. that
+    /// were left behind by processes that exited without removing them.
+    ///
+    /// Runs under the directory lock that creation takes too, so a file can't be replaced by a new
+    /// locator between the check and its removal.
     #[cfg(unix)]
     #[cfg(not(feature = "all_private"))]
     fn cleanup_directory(directory: &str) {
@@ -135,6 +139,9 @@ impl LocatorHeaderFinder {
         const MEMORY_MAPPED_FILE_PREFIX: &str = "Reloaded.Memory.Buffers.MemoryBuffer, PID ";
 
         let Ok(c_mmf_directory) = CString::new(directory) else {
+            return;
+        };
+        let Ok(_lock) = (unsafe { DirectoryLock::acquire(directory) }) else {
             return;
         };
         let dir = unsafe { opendir(c_mmf_directory.as_ptr()) };
@@ -156,36 +163,39 @@ impl LocatorHeaderFinder {
                 Err(_) => continue,
             };
 
-            // Extract PID from the file name
-            if let Some(pid_str) = file_name.strip_prefix(MEMORY_MAPPED_FILE_PREFIX) {
-                if let Ok(pid) = pid_str.parse::<i32>() {
-                    if !Self::is_process_running(pid) {
-                        // The name is relative to the directory being scanned, not to the
-                        // current directory.
-                        let mut path = String::with_capacity(directory.len() + 1 + file_name.len());
-                        path.push_str(directory);
-                        path.push('/');
-                        path.push_str(file_name);
-                        if let Ok(c_path) = CString::new(path) {
-                            unsafe {
-                                libc::unlink(c_path.as_ptr());
-                            }
-                        }
-                    }
+            if !file_name.starts_with(MEMORY_MAPPED_FILE_PREFIX) {
+                continue;
+            }
+
+            // The name is relative to the directory being scanned, not to the current directory.
+            let mut path = String::with_capacity(directory.len() + 1 + file_name.len());
+            path.push_str(directory);
+            path.push('/');
+            path.push_str(file_name);
+            let Ok(c_path) = CString::new(path) else {
+                continue;
+            };
+
+            unsafe {
+                let fd = libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                );
+                if fd == -1 {
+                    continue;
                 }
+
+                // Every creator keeps a lock on its file until it removes it, so an unlocked file
+                // belongs to a process that has exited, even if its PID has been reused since.
+                if is_abandoned(fd) {
+                    libc::unlink(c_path.as_ptr());
+                }
+
+                libc::close(fd);
             }
         }
 
         unsafe { libc::closedir(dir) };
-    }
-
-    #[cfg(unix)]
-    #[cfg(not(feature = "all_private"))]
-    fn is_process_running(pid: i32) -> bool {
-        unsafe {
-            #[cfg(unix)]
-            return kill(pid, 0) == 0 || errno().0 == libc::EPERM;
-        }
     }
 }
 
@@ -421,28 +431,30 @@ mod tests {
     #[test]
     #[cfg(unix)]
     #[cfg(not(feature = "all_private"))]
-    fn cleanup_removes_files_of_dead_processes_from_the_scanned_directory() {
+    fn cleanup_removes_abandoned_files_from_the_scanned_directory() {
+        use std::os::unix::io::AsRawFd;
+
         let directory = std::env::temp_dir().join(format!(
             "reloaded-buffers-cleanup-test-{}",
             get_sys_info().this_process_id
         ));
         std::fs::create_dir_all(&directory).unwrap();
 
-        // A process that has exited, and this (running) process.
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead_pid = child.id();
-        child.wait().unwrap();
-
+        // A file whose creator has exited (or whose PID now belongs to another process), and one
+        // whose creator still holds it open and locked.
         let prefix = "Reloaded.Memory.Buffers.MemoryBuffer, PID ";
-        let dead_file = directory.join(format!("{}{}", prefix, dead_pid));
+        let abandoned_file = directory.join(format!("{}{}", prefix, 1));
         let live_file = directory.join(format!("{}{}", prefix, get_sys_info().this_process_id));
-        std::fs::write(&dead_file, []).unwrap();
+        std::fs::write(&abandoned_file, []).unwrap();
         std::fs::write(&live_file, []).unwrap();
+        let live = std::fs::File::open(&live_file).unwrap();
+        assert_eq!(unsafe { libc::flock(live.as_raw_fd(), libc::LOCK_SH) }, 0);
 
         LocatorHeaderFinder::cleanup_directory(directory.to_str().unwrap());
 
-        assert!(!dead_file.exists());
+        assert!(!abandoned_file.exists());
         assert!(live_file.exists());
+        drop(live);
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

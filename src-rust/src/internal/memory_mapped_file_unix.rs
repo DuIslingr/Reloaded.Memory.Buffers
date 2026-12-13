@@ -10,9 +10,10 @@ use alloc::string::String;
 
 use errno::errno;
 use libc::{
-    c_int, c_uint, c_void, chmod, close, fstat, ftruncate, getuid, lstat, mkdir, mmap, munmap,
-    off_t, open, stat, unlink, EEXIST, ENOENT, MAP_SHARED, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR,
-    PROT_READ, PROT_WRITE, S_IFDIR, S_IFMT, S_IRWXU,
+    c_int, c_uint, c_void, chmod, close, flock, fstat, ftruncate, getuid, lstat, mkdir, mmap,
+    munmap, off_t, open, stat, unlink, EEXIST, EINTR, ENOENT, LOCK_EX, LOCK_NB, LOCK_SH,
+    MAP_SHARED, O_CLOEXEC, O_CREAT, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE,
+    S_IFDIR, S_IFMT, S_IRWXU,
 };
 
 use crate::internal::memory_mapped_file::MemoryMappedFile;
@@ -20,10 +21,6 @@ use crate::internal::memory_mapped_file::MemoryMappedFile;
 /// How many times to retry when the locator file disappears between the exclusive create and the
 /// open, or turns out to be stale.
 const MAX_OPEN_ATTEMPTS: usize = 4;
-
-/// A file last modified more than this many seconds before this process started cannot have been
-/// created by it. The margin absorbs the coarse resolution of the process start time.
-const STALE_FILE_MARGIN_SECS: i64 = 1;
 
 /// Directory holding the per-process locator files: `/tmp/.reloaded-<uid>/memory.buffers`.
 ///
@@ -58,15 +55,20 @@ impl UnixMemoryMappedFile {
     /// and maps `length` bytes of it.
     ///
     /// Creation is exclusive (`O_EXCL`), so exactly one library instance becomes the creator
-    /// (`already_existed` is false). A file left behind by an earlier process that had the same PID
-    /// is removed and created again.
+    /// (`already_existed` is false). The creator holds a shared `flock` on the file for as long as it
+    /// keeps it open; a file nobody holds a lock on was left behind by a process that has exited,
+    /// and is removed and created again. These steps run under an exclusive `flock` on [`base_dir`],
+    /// which the C# library takes too, so two library instances cannot both decide a file is stale
+    /// and replace it, and cleanup cannot remove a file that was just created.
     pub fn new(name: &str, length: usize) -> Result<UnixMemoryMappedFile, &'static str> {
         let mut path = base_dir();
         unsafe { ensure_private_directory(&path)? };
+        let directory_lock = unsafe { DirectoryLock::acquire(&path)? };
         path.push_str(name);
 
         let file_path = CString::new(path).map_err(|_| "Invalid locator file name.")?;
         let (file_descriptor, already_existed) = unsafe { open_or_create(&file_path)? };
+        drop(directory_lock);
 
         match unsafe { map_file(file_descriptor, length) } {
             Ok(data) => Ok(UnixMemoryMappedFile {
@@ -92,7 +94,39 @@ impl UnixMemoryMappedFile {
     }
 }
 
-/// Opens `path`, creating it exclusively if it does not exist.
+/// Exclusive `flock` on the locator directory, released when dropped.
+///
+/// Held while locator files are classified, removed and created, and while stale files are cleaned
+/// up; the C# library locks the same directory for the same steps.
+pub(crate) struct DirectoryLock(c_int);
+
+impl DirectoryLock {
+    pub(crate) unsafe fn acquire(directory: &str) -> Result<DirectoryLock, &'static str> {
+        let c_directory = CString::new(directory).map_err(|_| "Invalid locator directory.")?;
+        let fd = open(c_directory.as_ptr(), O_RDONLY | O_CLOEXEC);
+        if fd == -1 {
+            return Err("Failed to open the locator directory.");
+        }
+
+        while flock(fd, LOCK_EX) != 0 {
+            if errno().0 != EINTR {
+                close(fd);
+                return Err("Failed to lock the locator directory.");
+            }
+        }
+
+        Ok(DirectoryLock(fd))
+    }
+}
+
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        unsafe { close(self.0) };
+    }
+}
+
+/// Opens `path`, creating it exclusively if it does not exist. Call with the [`DirectoryLock`]
+/// held.
 ///
 /// Returns the descriptor and whether the file already existed.
 unsafe fn open_or_create(path: &CStr) -> Result<(c_int, bool), &'static str> {
@@ -103,6 +137,13 @@ unsafe fn open_or_create(path: &CStr) -> Result<(c_int, bool), &'static str> {
             S_IRWXU as c_uint,
         );
         if fd != -1 {
+            // Marks the file as in use for as long as this descriptor stays open.
+            if flock(fd, LOCK_SH) != 0 {
+                close(fd);
+                unlink(path.as_ptr());
+                return Err("Failed to lock the shared memory file.");
+            }
+
             return Ok((fd, false));
         }
 
@@ -110,7 +151,7 @@ unsafe fn open_or_create(path: &CStr) -> Result<(c_int, bool), &'static str> {
             return Err("Failed to create the shared memory file.");
         }
 
-        let fd = open(path.as_ptr(), O_RDWR | O_CLOEXEC);
+        let fd = open(path.as_ptr(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         if fd == -1 {
             if errno().0 == ENOENT {
                 // Removed between the two calls; try creating it again.
@@ -120,16 +161,24 @@ unsafe fn open_or_create(path: &CStr) -> Result<(c_int, bool), &'static str> {
             return Err("Failed to open the shared memory file.");
         }
 
-        if !is_from_earlier_process(fd) {
+        // A file whose creator has exited (for example an earlier process with our PID, whose
+        // header points into that process) is replaced.
+        if !is_abandoned(fd) {
             return Ok((fd, true));
         }
 
-        // Left behind by a dead process with our PID: its header points into that process.
         close(fd);
         unlink(path.as_ptr());
     }
 
     Err("Failed to open or create the shared memory file.")
+}
+
+/// Returns true if no other open descriptor holds a lock on the file, i.e. the library instance
+/// that created it has closed it or exited. Call with the [`DirectoryLock`] held.
+pub(crate) unsafe fn is_abandoned(fd: c_int) -> bool {
+    // Errors other than "locked" (e.g. a file system without flock) keep the file.
+    flock(fd, LOCK_EX | LOCK_NB) == 0
 }
 
 /// Maps `length` bytes of the file, first growing it to that length if needed.
@@ -162,128 +211,6 @@ unsafe fn map_file(fd: c_int, length: usize) -> Result<*mut u8, &'static str> {
     }
 
     Ok(data as *mut u8)
-}
-
-/// Returns true if the file behind `fd` was last written before this process started.
-// time_t is 32 bits on some targets, so the cast to i64 is not always a no-op.
-#[allow(clippy::unnecessary_cast)]
-unsafe fn is_from_earlier_process(fd: c_int) -> bool {
-    let Some(process_start) = process_start_time() else {
-        // Can't tell; trust the file.
-        return false;
-    };
-
-    let mut file_info = MaybeUninit::<stat>::uninit();
-    if fstat(fd, file_info.as_mut_ptr()) != 0 {
-        return false;
-    }
-
-    (file_info.assume_init().st_mtime as i64) < process_start - STALE_FILE_MARGIN_SECS
-}
-
-/// Returns the start time of this process, in seconds since the Unix epoch.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn process_start_time() -> Option<i64> {
-    // Field 22 of /proc/self/stat is the start time in clock ticks since boot; /proc/stat has the
-    // boot time. The command name (field 2) may contain spaces, so count fields after its ')'.
-    let stat = read_small_file(c"/proc/self/stat")?;
-    let after_name = &stat[stat.iter().rposition(|&x| x == b')')? + 1..];
-    let start_ticks: u64 = parse_ascii(
-        after_name
-            .split(|x| x.is_ascii_whitespace())
-            .filter(|x| !x.is_empty())
-            .nth(19)?,
-    )?;
-
-    let system_stat = read_small_file(c"/proc/stat")?;
-    let boot_time: u64 = system_stat
-        .split(|&x| x == b'\n')
-        .find_map(|line| line.strip_prefix(b"btime "))
-        .and_then(|value| parse_ascii(value.trim_ascii()))?;
-
-    let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if ticks_per_second <= 0 {
-        return None;
-    }
-
-    Some((boot_time + start_ticks / ticks_per_second as u64) as i64)
-}
-
-/// Returns the start time of this process, in seconds since the Unix epoch.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn process_start_time() -> Option<i64> {
-    use core::mem::size_of;
-    use libc::{getpid, proc_bsdinfo, proc_pidinfo, PROC_PIDTBSDINFO};
-
-    unsafe {
-        let mut info = MaybeUninit::<proc_bsdinfo>::zeroed();
-        let size = size_of::<proc_bsdinfo>() as c_int;
-        let read = proc_pidinfo(
-            getpid(),
-            PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr() as *mut c_void,
-            size,
-        );
-
-        if read != size {
-            return None;
-        }
-
-        Some(info.assume_init().pbi_start_tvsec as i64)
-    }
-}
-
-/// Returns the start time of this process, in seconds since the Unix epoch.
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
-)))]
-fn process_start_time() -> Option<i64> {
-    None
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn read_small_file(path: &CStr) -> Option<alloc::vec::Vec<u8>> {
-    let mut content = alloc::vec::Vec::<u8>::with_capacity(4096);
-    unsafe {
-        let fd = open(path.as_ptr(), libc::O_RDONLY | O_CLOEXEC);
-        if fd == -1 {
-            return None;
-        }
-
-        loop {
-            content.reserve(4096);
-            let spare = content.capacity() - content.len();
-            let read = libc::read(
-                fd,
-                content.as_mut_ptr().add(content.len()) as *mut c_void,
-                spare,
-            );
-
-            if read < 0 {
-                close(fd);
-                return None;
-            }
-
-            if read == 0 {
-                break;
-            }
-
-            content.set_len(content.len() + read as usize);
-        }
-
-        close(fd);
-    }
-
-    Some(content)
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn parse_ascii(text: &[u8]) -> Option<u64> {
-    core::str::from_utf8(text).ok()?.parse().ok()
 }
 
 /// Creates the per-user directory (mode 0700) if needed and makes sure it belongs to the current
@@ -330,12 +257,16 @@ unsafe fn ensure_private_directory(base_dir: &str) -> Result<(), &'static str> {
 impl Drop for UnixMemoryMappedFile {
     fn drop(&mut self) {
         let _ = unsafe { munmap(self.data as *mut c_void, self.length) };
-        unsafe { close(self.file_descriptor) };
+
+        // Remove the file while still holding its lock, so nothing can replace it with a new
+        // locator in between and have that one removed instead.
         if !self.already_existed {
             unsafe {
                 unlink(self.file_path.as_ptr());
             }
         }
+
+        unsafe { close(self.file_descriptor) };
     }
 }
 
@@ -356,10 +287,10 @@ impl MemoryMappedFile for UnixMemoryMappedFile {
 mod tests {
     use super::*;
     use crate::utilities::cached::get_sys_info;
-    use std::fs::{self, File, FileTimes};
+    use std::fs::{self, File};
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::io::AsRawFd;
     use std::sync::{Arc, Barrier};
-    use std::time::{Duration, SystemTime};
 
     fn test_file_name(test: &str) -> String {
         format!("/{} PID {}", test, get_sys_info().this_process_id)
@@ -466,21 +397,29 @@ mod tests {
     }
 
     #[test]
-    fn stale_file_from_an_earlier_process_is_replaced() {
-        let name = test_file_name("stale_file_from_an_earlier_process_is_replaced");
+    fn abandoned_file_is_replaced() {
+        let name = test_file_name("abandoned_file_is_replaced");
         let path = test_file_path(&name);
         UnixMemoryMappedFile::new(&name, 4096).unwrap(); // creates the directory
 
-        // A file left behind by an earlier process with our PID, holding a header address.
+        // A file left behind by an earlier process with our PID, holding a header address. No
+        // library instance holds it open, so nothing holds a lock on it.
         fs::write(&path, 0x1234usize.to_ne_bytes()).unwrap();
-        let file = File::options().write(true).open(&path).unwrap();
-        let old = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
-        file.set_times(FileTimes::new().set_modified(old)).unwrap();
-        drop(file);
 
         let mmf = UnixMemoryMappedFile::new(&name, 4096).unwrap();
         assert!(!mmf.already_existed);
         assert_eq!(unsafe { *(mmf.data as *const usize) }, 0);
+    }
+
+    #[test]
+    fn file_held_by_its_creator_is_joined() {
+        let name = test_file_name("file_held_by_its_creator_is_joined");
+        let creator = UnixMemoryMappedFile::new(&name, 4096).unwrap();
+        unsafe { *(creator.data as *mut usize) = 0x1234 };
+
+        let joiner = UnixMemoryMappedFile::new(&name, 4096).unwrap();
+        assert!(joiner.already_existed);
+        assert_eq!(unsafe { *(joiner.data as *const usize) }, 0x1234);
     }
 
     #[test]
@@ -489,8 +428,9 @@ mod tests {
         let path = test_file_path(&name);
         UnixMemoryMappedFile::new(&name, 4096).unwrap(); // creates the directory
 
-        // A creator that has created the file but not resized it yet.
-        File::create(&path).unwrap();
+        // A creator that has created (and locked) the file but not resized it yet.
+        let creator = File::create(&path).unwrap();
+        assert_eq!(unsafe { flock(creator.as_raw_fd(), LOCK_SH) }, 0);
 
         let length = 4096 * 2;
         let mmf = UnixMemoryMappedFile::new(&name, length).unwrap();
