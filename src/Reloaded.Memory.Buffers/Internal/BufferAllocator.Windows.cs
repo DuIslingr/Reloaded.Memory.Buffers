@@ -88,7 +88,9 @@ internal static partial class BufferAllocator
         bool hasIsWow64 = IsWow64Process(process.Handle, out var isWow64);
         GetSystemInfo(out SYSTEM_INFO systemInfo);
 
-        nuint maxAddress = 0x7FFFFFFF; // 32bit max
+        // 32-bit target: up to 4 GiB if it is large address aware. If it is not, the upper 2 GiB is outside
+        // its address space, so VirtualQueryEx never reports free memory there and the scan cannot use it.
+        nuint maxAddress = 0xFFFEFFFF;
 
         // If target is not using WoW64 emulation layer, trust GetSystemInfo for max address.
         if (hasIsWow64 && !isWow64)
