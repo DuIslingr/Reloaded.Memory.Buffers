@@ -75,7 +75,7 @@ internal static partial class BufferAllocator
     {
         result = default;
         Span<nuint> results = stackalloc nuint[4];
-        foreach (var addr in GetBufferPointersInPageRange(pageAddress, pageSize, (int)settings.Size, settings.MinAddress, settings.MaxAddress, results))
+        foreach (var addr in GetBufferPointersInPageRange(pageAddress, pageSize, settings.Size, settings.MinAddress, settings.MaxAddress, results))
         {
             int kr = mach_vm_allocate(selfTask, (nuint)(&addr), settings.Size, 0);
 
@@ -89,7 +89,7 @@ internal static partial class BufferAllocator
         return false;
     }
 
-    private static Span<nuint> GetBufferPointersInPageRange(nuint pageAddress, nuint pageSize, int bufferSize, nuint minimumPtr, nuint maximumPtr, Span<nuint> results)
+    private static Span<nuint> GetBufferPointersInPageRange(nuint pageAddress, nuint pageSize, uint bufferSize, nuint minimumPtr, nuint maximumPtr, Span<nuint> results)
     {
         nuint pageStart = pageAddress;
         nuint pageEnd = pageAddress + pageSize;

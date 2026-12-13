@@ -101,4 +101,30 @@ public class BufferTests
         catch (Exception e) { return e; }
         return null;
     }
+
+    [Fact]
+    public void Sanitize_ShouldRejectSizeThatOverflowsWhenRounded()
+    {
+        var settings = new BufferAllocatorSettings { MinAddress = 0, MaxAddress = Cached.GetMaxAddress(), Size = uint.MaxValue };
+        settings.Invoking(x => x.Sanitize()).Should().Throw<ArgumentOutOfRangeException>();
+    }
+
+    [Fact]
+    public void Sanitize_ShouldRoundUpToGranularity()
+    {
+        var settings = new BufferAllocatorSettings { MinAddress = 0, MaxAddress = Cached.GetMaxAddress(), Size = 1 };
+        settings.Sanitize();
+        settings.Size.Should().Be((uint)Cached.GetAllocationGranularity());
+    }
+
+    [Fact]
+    public void FromProximity_ShouldRejectSizeAbove4GiB()
+    {
+        if (IntPtr.Size < 8)
+            return;
+
+        var size = unchecked((nuint)0x1_0000_1000UL);
+        FluentActions.Invoking(() => BufferAllocatorSettings.FromProximity(0x1000, 0x10000, size)).Should().Throw<ArgumentOutOfRangeException>();
+        FluentActions.Invoking(() => BufferSearchSettings.FromProximity(0x1000, 0x10000, size)).Should().Throw<ArgumentOutOfRangeException>();
+    }
 }

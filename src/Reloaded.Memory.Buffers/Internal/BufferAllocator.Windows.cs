@@ -105,7 +105,7 @@ internal static partial class BufferAllocator
             return false;
 
         Span<nuint> results = stackalloc nuint[4];
-        foreach (var addr in GetBufferPointersInPageRange(ref pageInfo, (int)settings.Size, settings.MinAddress, settings.MaxAddress, results))
+        foreach (var addr in GetBufferPointersInPageRange(ref pageInfo, settings.Size, settings.MinAddress, settings.MaxAddress, results))
         {
             // ReSharper disable once RedundantCast
             nuint allocated = k32.VirtualAlloc(addr, (nuint)settings.Size);
@@ -135,7 +135,7 @@ internal static partial class BufferAllocator
     /// <param name="maximumPtr">The minimum pointer an allocation can occupy.</param>
     /// <param name="results">Span containing the results; must have at least 4 items.</param>
     /// <returns>Zero if the operation fails; otherwise positive value.</returns>
-    private static Span<nuint> GetBufferPointersInPageRange(ref MEMORY_BASIC_INFORMATION pageInfo, int bufferSize, nuint minimumPtr,
+    private static Span<nuint> GetBufferPointersInPageRange(ref MEMORY_BASIC_INFORMATION pageInfo, uint bufferSize, nuint minimumPtr,
         nuint maximumPtr, Span<nuint> results)
     {
         nuint pageStart = pageInfo.BaseAddress;

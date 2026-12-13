@@ -62,8 +62,12 @@ public struct BufferAllocatorSettings
     /// <param name="target">Target address.</param>
     /// <param name="size">Size required in the settings.</param>
     /// <returns>Settings that would satisfy this search.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="size"/> is larger than <see cref="uint.MaxValue"/>.</exception>
     public static BufferAllocatorSettings FromProximity(nuint proximity, nuint target, nuint size)
     {
+        if (size > uint.MaxValue)
+            ThrowSizeTooLarge(nameof(size));
+
         return new BufferAllocatorSettings()
         {
             MaxAddress = Mathematics.AddWithOverflowCap(target, proximity),
@@ -75,12 +79,22 @@ public struct BufferAllocatorSettings
     /// <summary>
     ///     Sanitizes the input values.
     /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException"><see cref="Size"/> no longer fits in 32 bits after rounding.</exception>
     public void Sanitize()
     {
         // On Windows, VirtualAlloc treats 0 as 'any address', we might aswell avoid this out the gate.
         if (Polyfills.IsWindows() && MinAddress < (ulong)Cached.GetAllocationGranularity())
             MinAddress = (nuint)Cached.GetAllocationGranularity();
 
-        Size = (uint)Mathematics.RoundUp(Math.Max(Size, 1), Cached.GetAllocationGranularity());
+        // Round in 64-bit: near uint.MaxValue the rounded size no longer fits (and nuint wraps on 32-bit).
+        ulong granularity = (ulong)Cached.GetAllocationGranularity();
+        ulong rounded = ((Math.Max(Size, 1u) + granularity - 1) / granularity) * granularity;
+        if (rounded > uint.MaxValue)
+            ThrowSizeTooLarge(nameof(Size));
+
+        Size = (uint)rounded;
     }
+
+    internal static void ThrowSizeTooLarge(string paramName)
+        => throw new ArgumentOutOfRangeException(paramName, "Size must fit in a 32-bit unsigned integer after rounding up to the allocation granularity.");
 }
