@@ -17,6 +17,20 @@ public class LocatorItemTests
     }
 
     [Fact]
+    public unsafe void Fields_ShouldBeAtSpecificationOffsets()
+    {
+        // Specification: BaseAddress, u32 IsTaken, u32 Size, u32 Position.
+        var item = new LocatorItem(0, 0x11223344) { Position = 0x55667788 };
+        item.TryLock();
+        var bytes = (byte*)&item;
+
+        (*(nuint*)bytes).Should().Be((nuint)0);
+        (*(int*)(bytes + IntPtr.Size)).Should().Be(1);
+        (*(uint*)(bytes + IntPtr.Size + 4)).Should().Be(0x11223344u);
+        (*(uint*)(bytes + IntPtr.Size + 8)).Should().Be(0x55667788u);
+    }
+
+    [Fact]
     public void TryLock_ShouldLockItem_WhenLockIsAvailable()
     {
         // Arrange

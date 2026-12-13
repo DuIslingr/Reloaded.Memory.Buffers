@@ -23,6 +23,38 @@ public class LocatorHeaderTests
     }
 
     [Fact]
+    public unsafe void NumItems_ShouldBeAtSpecificationOffset()
+    {
+        // Specification: ThisAddress, NextLocatorPtr, u32 IsLocked, u8 Flags, u8 NumItems, u8, u8.
+        byte* buffer = stackalloc byte[sizeof(LocatorHeader)];
+        new Span<byte>(buffer, sizeof(LocatorHeader)).Clear();
+        var header = (LocatorHeader*)buffer;
+
+        header->NumItems = 5;
+
+        var specOffset = (IntPtr.Size * 2) + sizeof(int) + 1;
+        buffer[specOffset].Should().Be(5);
+        buffer[specOffset - 1].Should().Be(0); // flags untouched
+    }
+
+    [Fact]
+    public unsafe void NumItems_ShouldReadCountWrittenByLegacyLayout()
+    {
+        // C# releases up to 3.0.x wrote the count to the last byte of the header.
+        byte* buffer = stackalloc byte[sizeof(LocatorHeader)];
+        new Span<byte>(buffer, sizeof(LocatorHeader)).Clear();
+        var header = (LocatorHeader*)buffer;
+        var legacyOffset = (IntPtr.Size * 2) + sizeof(int) + 3;
+
+        buffer[legacyOffset] = 3;
+        header->NumItems.Should().Be(3);
+
+        header->NumItems++;
+        buffer[legacyOffset].Should().Be(4);
+        header->NumItems.Should().Be(4);
+    }
+
+    [Fact]
     public void HasCorrectMaxItemCount()
     {
         var expected = IntPtr.Size == 4 ? 255 : 203;

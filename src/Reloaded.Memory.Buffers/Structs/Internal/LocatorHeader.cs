@@ -58,8 +58,15 @@ internal unsafe struct LocatorHeader
     public bool IsLocked => _isLocked == 1;
 
     private byte _flags;
-    private readonly byte _pad1;
-    private readonly byte _pad2;
+
+    // Item count at the offset the specification (and the Rust port) uses: right after the flags.
+    private byte _numItems;
+    private readonly byte _reserved;
+
+    // Copy of the item count at the offset used by C# releases up to 3.0.x, which placed the count
+    // in the last padding byte. Kept in sync so an older copy of this library loaded into the same
+    // process keeps seeing the right count, and so we see the items it registered.
+    private byte _legacyNumItems;
 
     /// <summary>
     ///     Version represented by the first 3 bits of _flags.
@@ -73,7 +80,19 @@ internal unsafe struct LocatorHeader
     /// <summary>
     ///     Number of items in this buffer.
     /// </summary>
-    public byte NumItems;
+    /// <remarks>
+    ///     Writes go to both the specification offset and the legacy offset. Reads take the larger of the
+    ///     two, because the count only ever grows and a legacy writer only updates its own copy.
+    /// </remarks>
+    public byte NumItems
+    {
+        get => Math.Max(_numItems, _legacyNumItems);
+        set
+        {
+            _numItems = value;
+            _legacyNumItems = value;
+        }
+    }
 
     /// <summary>
     ///     True if next locator is present.
