@@ -30,7 +30,7 @@ public unsafe class BufferLocatorTests
         LocatorHeader* address = LocatorHeaderFinder.Find(out LocatorHeaderFinder.FindReason reason);
 
         // Assert
-        ((nuint)address).Should().NotBeNull();
+        ((nuint)address).Should().NotBe((nuint)0);
         reason.Should().Be(LocatorHeaderFinder.FindReason.PreviouslyExisted);
         LocatorHeaderFinder.Reset();
     }
@@ -42,7 +42,7 @@ public unsafe class BufferLocatorTests
         LocatorHeader* address = LocatorHeaderFinder.Find(out LocatorHeaderFinder.FindReason reason);
 
         // Assert
-        ((nuint)address).Should().NotBeNull();
+        ((nuint)address).Should().NotBe((nuint)0);
         reason.Should().Be(LocatorHeaderFinder.FindReason.Created);
     }
 
@@ -52,17 +52,24 @@ public unsafe class BufferLocatorTests
         // Act
         LocatorHeader* address = LocatorHeaderFinder.Find(out LocatorHeaderFinder.FindReason _);
 
-        // Assert
-        var expected = Math.Round((Cached.GetAllocationGranularity() - sizeof(LocatorHeader)) / (float) LocatorHeader.LengthOfPreallocatedChunks);
+        // Assert: the space after the header is split into consecutive chunks, the last one possibly shorter.
+        var remaining = (uint)(Cached.GetAllocationGranularity() - LocatorHeader.Length);
+        var expected = (remaining + LocatorHeader.LengthOfPreallocatedChunks - 1) / LocatorHeader.LengthOfPreallocatedChunks;
         address->NumItems.Should().Be((byte)expected);
 
+        var expectedAddress = (nuint)address + LocatorHeader.Length;
+        uint totalSize = 0;
         for (int x = 0; x < address->NumItems; x++)
         {
             var item = address->GetItem(x);
             item->Position.Should().Be(0);
-            item->BaseAddress.Should().NotBeNull();
-            item->Size.Should().BeGreaterThan(0);
+            item->BaseAddress.Should().Be(expectedAddress);
+            item->Size.Should().Be(Math.Min(LocatorHeader.LengthOfPreallocatedChunks, remaining - totalSize));
+            expectedAddress += item->Size;
+            totalSize += item->Size;
         }
+
+        totalSize.Should().Be(remaining);
     }
 
     [Fact]
@@ -73,10 +80,10 @@ public unsafe class BufferLocatorTests
         LocatorHeader* secondAddress = LocatorHeaderFinder.Find(out LocatorHeaderFinder.FindReason secondReason);
 
         // Assert
-        ((nuint)firstAddress).Should().NotBeNull();
+        ((nuint)firstAddress).Should().NotBe((nuint)0);
         firstReason.Should().Be(LocatorHeaderFinder.FindReason.Created);
 
-        ((nuint)secondAddress).Should().NotBeNull();
+        ((nuint)secondAddress).Should().NotBe((nuint)0);
         secondReason.Should().Be(LocatorHeaderFinder.FindReason.Cached);
 
         ((nuint)firstAddress).Should().Be((nuint)secondAddress);

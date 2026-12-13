@@ -248,6 +248,7 @@ public class LocatorHeaderTests
         item!.Value.Item->Size.Should().BeGreaterOrEqualTo(size);
         Assert.True(item.Value.Item->BaseAddress >= minAddress);
         Assert.True(item.Value.Item->BaseAddress <= maxAddress);
+        Assert.True(item.Value.Item->Size <= maxAddress - item.Value.Item->BaseAddress); // Ends within range too.
         item.Value.Dispose();
     }
 
@@ -305,6 +306,6 @@ public class LocatorHeaderTests
 
         // Assert
         nextCached.Should().Be(next);
-        next.Should().NotBe(0);
+        next.Should().NotBe((nuint)0);
     }
 }
