@@ -6,6 +6,13 @@ use crate::utilities::cached::get_sys_info;
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
 
+#[cfg(all(target_os = "windows", feature = "external_processes"))]
+use {
+    crate::internal::buffer_allocator_windows::ProcessHandle,
+    windows_sys::Win32::System::Memory::VirtualFreeEx,
+    windows_sys::Win32::System::Threading::PROCESS_VM_OPERATION,
+};
+
 #[cfg(target_os = "macos")]
 use {
     mach::kern_return::KERN_SUCCESS,
@@ -96,7 +103,7 @@ impl PrivateAllocation {
         use core::ffi::c_void;
 
         unsafe {
-            #[cfg(feature = "external_process")]
+            #[cfg(feature = "external_processes")]
             {
                 if self._this_process_id == get_sys_info().this_process_id {
                     let result =
@@ -105,7 +112,8 @@ impl PrivateAllocation {
                         // "Failed to free memory on Windows"
                     }
                 } else {
-                    let process_handle = ProcessHandle::open_process(self._this_process_id);
+                    let process_handle =
+                        ProcessHandle::open_process(self._this_process_id, PROCESS_VM_OPERATION);
                     let result = VirtualFreeEx(
                         process_handle.get_handle(),
                         self.base_address.as_ptr() as *mut c_void,
@@ -118,7 +126,7 @@ impl PrivateAllocation {
                 };
             }
 
-            #[cfg(not(feature = "external_process"))]
+            #[cfg(not(feature = "external_processes"))]
             {
                 let result = VirtualFree(self.base_address.as_ptr() as *mut c_void, 0, MEM_RELEASE);
                 if result == 0 {

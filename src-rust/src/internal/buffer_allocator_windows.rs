@@ -9,14 +9,20 @@ use crate::utilities::wrappers::Unaligned;
 use core::ffi::c_void;
 use core::mem::{size_of, zeroed};
 use core::sync::atomic::AtomicI32;
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE,
     MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
 };
-use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-use windows_sys::Win32::System::Threading::IsWow64Process;
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_ALL_ACCESS};
+#[cfg(feature = "external_processes")]
+use {
+    windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE},
+    windows_sys::Win32::System::Memory::{VirtualAllocEx, VirtualFreeEx, VirtualQueryEx},
+    windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO},
+    windows_sys::Win32::System::Threading::{
+        IsWow64Process, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION,
+        PROCESS_VM_OPERATION,
+    },
+};
 
 // Abstractions for kernel32 functions //
 pub trait Kernel32 {
@@ -56,12 +62,12 @@ impl Kernel32 for LocalKernel32 {
     }
 }
 
-#[cfg(feature = "external_process")]
+#[cfg(feature = "external_processes")]
 pub struct RemoteKernel32 {
     handle: HANDLE,
 }
 
-#[cfg(feature = "external_process")]
+#[cfg(feature = "external_processes")]
 impl Kernel32 for RemoteKernel32 {
     fn virtual_query(
         &self,
@@ -96,23 +102,30 @@ impl Kernel32 for RemoteKernel32 {
 }
 
 // Abstractions for Process //
+#[cfg(feature = "external_processes")]
 pub(crate) struct ProcessHandle {
     handle: HANDLE,
 }
 
+#[cfg(feature = "external_processes")]
 impl ProcessHandle {
-    // open_process opens a new process with the given id and returns a ProcessHandle.
-    pub unsafe fn open_process(id: u32) -> Self {
+    // open_process opens a new process with the given id and access rights, and returns a ProcessHandle.
+    pub unsafe fn open_process(id: u32, access: PROCESS_ACCESS_RIGHTS) -> Self {
         ProcessHandle {
-            handle: OpenProcess(PROCESS_ALL_ACCESS, 0, id),
+            handle: OpenProcess(access, 0, id),
         }
     }
 
     pub fn is_valid(&self) -> bool {
         self.handle != 0
     }
+
+    pub fn get_handle(&self) -> HANDLE {
+        self.handle
+    }
 }
 
+#[cfg(feature = "external_processes")]
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
         unsafe {
@@ -126,14 +139,9 @@ impl Drop for ProcessHandle {
 
 // Helpers //
 
-fn get_max_windows_address(process_id: u32, handle: HANDLE) -> usize {
-    if get_sys_info().this_process_id == process_id {
-        // Note: In WOW64 mode, the following rules apply:
-        // - If current process is large address aware, this will return 0xFFFEFFFF.
-        // - If it is not LAA, this should return 0x7FFEFFFF.
-        return get_sys_info().max_address;
-    }
-
+/// Returns the highest address usable in another process.
+#[cfg(feature = "external_processes")]
+fn get_max_windows_address(handle: HANDLE) -> usize {
     unsafe {
         // Is this Windows on Windows 64? (x86 app running on x64 Windows)
         let mut is_wow64: BOOL = Default::default();
@@ -142,7 +150,9 @@ fn get_max_windows_address(process_id: u32, handle: HANDLE) -> usize {
         let mut system_info: SYSTEM_INFO = zeroed();
         GetSystemInfo(&mut system_info);
 
-        let mut max_address = 0x7FFFFFFF; // 32bit max
+        // 32-bit target: up to 4 GiB if it is large address aware. If it is not, the upper 2 GiB is
+        // outside its address space, so VirtualQueryEx never reports free memory there.
+        let mut max_address = 0xFFFEFFFF;
 
         // If target is not using WoW64 emulation layer, trust GetSystemInfo for max address.
         if is_wow64 == 0 && has_is_wow64 {
@@ -157,8 +167,22 @@ fn get_max_windows_address(process_id: u32, handle: HANDLE) -> usize {
 pub fn allocate_windows(
     settings: &BufferAllocatorSettings,
 ) -> Result<LocatorItem, BufferAllocationError> {
+    // Our own process needs no handle.
+    if settings.target_process_id == get_sys_info().this_process_id {
+        // Note: In WOW64 mode, the following rules apply:
+        // - If current process is large address aware, this will return 0xFFFEFFFF.
+        // - If it is not LAA, this should return 0x7FFEFFFF.
+        return allocate_fast(&LocalKernel32 {}, get_sys_info().max_address, settings);
+    }
+
+    #[cfg(feature = "external_processes")]
     unsafe {
-        let process_handle = ProcessHandle::open_process(settings.target_process_id);
+        // Only the rights the allocator uses: VirtualQueryEx and IsWow64Process need
+        // PROCESS_QUERY_INFORMATION, VirtualAllocEx/VirtualFreeEx need PROCESS_VM_OPERATION.
+        let process_handle = ProcessHandle::open_process(
+            settings.target_process_id,
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION,
+        );
 
         if !process_handle.is_valid() {
             return Err(BufferAllocationError::new(
@@ -167,21 +191,17 @@ pub fn allocate_windows(
             ));
         }
 
-        let handle = process_handle.handle;
-        let max_address = get_max_windows_address(settings.target_process_id, handle);
-
-        #[cfg(feature = "external_process")]
-        {
-            return if get_sys_info().this_process_id == settings.target_process_id {
-                allocate_fast(&LocalKernel32 {}, max_address, &settings)
-            } else {
-                allocate_fast(&RemoteKernel32 { handle }, max_address, &settings)
-            };
-        }
-
-        #[cfg(not(feature = "external_process"))]
-        allocate_fast(&LocalKernel32 {}, max_address, settings)
+        let handle = process_handle.get_handle();
+        let max_address = get_max_windows_address(handle);
+        allocate_fast(&RemoteKernel32 { handle }, max_address, settings)
     }
+
+    // Without the feature, the local allocator would hand back memory in the wrong process.
+    #[cfg(not(feature = "external_processes"))]
+    Err(BufferAllocationError::new(
+        *settings,
+        "Allocating in another process requires the external_processes feature",
+    ))
 }
 
 fn allocate_fast<T: Kernel32>(
