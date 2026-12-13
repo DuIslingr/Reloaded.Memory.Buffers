@@ -155,7 +155,7 @@ public unsafe class LinuxMapParserTests
         using var fromFile = LinuxMapParser.ParseMemoryMap(pid);
         fromFile.Length.Should().BeGreaterThan(0);
         for (int x = 1; x < fromFile.Length; x++)
-            fromFile.Span[x].StartAddress.Should().BeGreaterOrEqualTo(fromFile.Span[x - 1].EndAddress);
+            ((ulong)fromFile.Span[x].StartAddress).Should().BeGreaterOrEqualTo((ulong)fromFile.Span[x - 1].EndAddress);
     }
 
     [Fact]
