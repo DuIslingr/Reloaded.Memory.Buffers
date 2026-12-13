@@ -28,8 +28,14 @@ internal static partial class BufferAllocator
     private static unsafe LocatorItem AllocateFast<T>(T k32, nuint maxAddress, BufferAllocatorSettings settings) where T : IKernel32
     {
         maxAddress = Min(maxAddress, settings.MaxAddress);
+
+        // Retrying only helps when a VirtualAlloc failed, e.g. because another thread took the region between
+        // our query and our allocation. If the walk found no candidate at all, repeating it finds none again.
+        bool allocationFailed = false;
         for (int x = 0; x < settings.RetryCount; x++)
         {
+            bool failedThisPass = false;
+
             // Until we get all of the pages.
             nuint currentAddress = settings.MinAddress;
             while (currentAddress <= maxAddress)
@@ -41,17 +47,26 @@ internal static partial class BufferAllocator
                     break;
 
                 // Add the page and increment address iterator to go to next page.
-                if (TryAllocateBuffer(k32, ref memoryInformation, settings, out var item))
+                if (TryAllocateBuffer(k32, ref memoryInformation, settings, ref failedThisPass, out var item))
                     return item;
 
-                currentAddress += memoryInformation.RegionSize;
+                if (!TryGetRegionEnd(ref memoryInformation, currentAddress, out currentAddress))
+                    break;
             }
+
+            allocationFailed |= failedThisPass;
+            if (!failedThisPass)
+                break;
         }
 
         // See remarks on 'BruteForce' in BufferAllocatorSettings, as for why this code exists.
         // I'm not particularly fond of it, but what can you do?
-        if (settings.BruteForce)
+        // It only helps when VirtualAlloc failed in a region reported as free: if the walk above found no
+        // candidate, there is none at a finer step either. Regions that are not free are skipped whole.
+        if (settings.BruteForce && allocationFailed)
         {
+            var granularity = (nuint)Cached.GetAllocationGranularity();
+            bool ignored = false;
             nuint currentAddress = settings.MinAddress;
             while (currentAddress <= maxAddress)
             {
@@ -60,14 +75,40 @@ internal static partial class BufferAllocator
                 if (hasItem == 0)
                     break;
 
-                if (TryAllocateBuffer(k32, ref memoryInformation, settings, out var item))
+                if (memoryInformation.State != MEM_STATE.FREE)
+                {
+                    if (!TryGetRegionEnd(ref memoryInformation, currentAddress, out currentAddress))
+                        break;
+
+                    continue;
+                }
+
+                if (TryAllocateBuffer(k32, ref memoryInformation, settings, ref ignored, out var item))
                     return item;
 
-                currentAddress += (nuint)Cached.GetAllocationGranularity();
+                var next = currentAddress + granularity;
+                if (next < currentAddress)
+                    break;
+
+                currentAddress = next;
             }
         }
 
         throw new MemoryBufferAllocationException(settings.MinAddress, settings.MaxAddress, (int)settings.Size);
+    }
+
+    /// <summary>
+    ///     Gets the address right after the region returned by VirtualQuery.
+    /// </summary>
+    /// <param name="pageInfo">The queried region.</param>
+    /// <param name="currentAddress">The address that was queried.</param>
+    /// <param name="next">Receives the end of the region.</param>
+    /// <returns>False if the end does not lie above <paramref name="currentAddress"/> (end of the address space).</returns>
+    private static bool TryGetRegionEnd(ref MEMORY_BASIC_INFORMATION pageInfo, nuint currentAddress, out nuint next)
+    {
+        // The region starts at or before the queried address, so step from its base, not from the query address.
+        next = pageInfo.BaseAddress + pageInfo.RegionSize;
+        return next > currentAddress;
     }
 
     /// <summary>
@@ -99,7 +140,7 @@ internal static partial class BufferAllocator
         return maxAddress;
     }
 
-    private static bool TryAllocateBuffer<T>(T k32, ref MEMORY_BASIC_INFORMATION pageInfo, BufferAllocatorSettings settings, out LocatorItem result) where T : IKernel32
+    private static bool TryAllocateBuffer<T>(T k32, ref MEMORY_BASIC_INFORMATION pageInfo, BufferAllocatorSettings settings, ref bool allocationFailed, out LocatorItem result) where T : IKernel32
     {
         result = default;
         // Fast return if page is not free.
@@ -112,12 +153,16 @@ internal static partial class BufferAllocator
             // ReSharper disable once RedundantCast
             nuint allocated = k32.VirtualAlloc(addr, (nuint)settings.Size);
             if (allocated == 0)
+            {
+                allocationFailed = true;
                 continue;
+            }
 
             // Sanity test in case of '0' value input.
             if (allocated != addr)
             {
                 k32.VirtualFree(allocated, (UIntPtr)0);
+                allocationFailed = true;
                 continue;
             }
 
