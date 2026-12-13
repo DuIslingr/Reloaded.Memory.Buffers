@@ -40,9 +40,13 @@ static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(not(feature = "all_private"))]
 const INITIALISATION_WAIT_ATTEMPTS: u32 = 5000;
 
-/// The reason the variable was last found.
 #[cfg(test)]
-pub(crate) static mut LAST_FIND_REASON: FindReason = FindReason::Cached;
+std::thread_local! {
+    /// The reason the locator was last found by this thread. Kept per thread so that tests calling
+    /// `find` from several threads at once do not race on it.
+    static LAST_FIND_REASON: core::cell::Cell<FindReason> =
+        const { core::cell::Cell::new(FindReason::Cached) };
+}
 
 impl LocatorHeaderFinder {
     pub unsafe fn find() -> Result<*mut LocatorHeader, &'static str> {
@@ -104,8 +108,14 @@ impl LocatorHeaderFinder {
     }
 
     #[cfg(test)]
-    unsafe fn set_last_find_reason(reason: FindReason) {
-        LAST_FIND_REASON = reason;
+    fn set_last_find_reason(reason: FindReason) {
+        LAST_FIND_REASON.with(|x| x.set(reason));
+    }
+
+    /// The reason the locator was last found by the calling thread.
+    #[cfg(test)]
+    pub(crate) fn last_find_reason() -> FindReason {
+        LAST_FIND_REASON.with(|x| x.get())
     }
 
     #[cfg(unix)]
@@ -310,7 +320,6 @@ pub(crate) enum FindReason {
 mod tests {
     use super::FindReason;
     use super::LocatorHeaderFinder;
-    use crate::internal::locator_header_finder::LAST_FIND_REASON;
     use crate::structs::internal::locator_header::LENGTH_OF_PREALLOCATED_CHUNKS;
     use crate::structs::internal::LocatorHeader;
     use crate::utilities::cached::get_sys_info;
@@ -330,7 +339,7 @@ mod tests {
             (*header).initialize(map.length());
 
             let address = LocatorHeaderFinder::find().unwrap();
-            assert_eq!(LAST_FIND_REASON, FindReason::PreviouslyExisted);
+            assert_eq!(LocatorHeaderFinder::last_find_reason(), FindReason::PreviouslyExisted);
             assert_eq!(address, header);
             LocatorHeaderFinder::reset();
         }
@@ -354,7 +363,7 @@ mod tests {
 
             let address = LocatorHeaderFinder::find().unwrap();
             creator.join().unwrap();
-            assert_eq!(LAST_FIND_REASON, FindReason::PreviouslyExisted);
+            assert_eq!(LocatorHeaderFinder::last_find_reason(), FindReason::PreviouslyExisted);
             assert_eq!(address as usize, header);
             LocatorHeaderFinder::reset();
         }
@@ -368,7 +377,7 @@ mod tests {
             let address = LocatorHeaderFinder::find().unwrap();
             assert!(!address.is_null());
 
-            assert_eq!(LAST_FIND_REASON, FindReason::Created);
+            assert_eq!(LocatorHeaderFinder::last_find_reason(), FindReason::Created);
             assert_eq!((*address).this_address.load(Ordering::Acquire), address);
         }
     }
@@ -379,10 +388,10 @@ mod tests {
             LocatorHeaderFinder::reset();
 
             let first_address = LocatorHeaderFinder::find().unwrap();
-            let first_reason = LAST_FIND_REASON;
+            let first_reason = LocatorHeaderFinder::last_find_reason();
 
             let second_address = LocatorHeaderFinder::find().unwrap();
-            let second_reason = LAST_FIND_REASON;
+            let second_reason = LocatorHeaderFinder::last_find_reason();
 
             assert!(!first_address.is_null());
             assert_eq!(first_reason, FindReason::Created);
