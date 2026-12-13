@@ -49,6 +49,18 @@ public unsafe struct SafeLocatorItem : IDisposable
     /// </remarks>
     public nuint Append<T>(in T data) where T : unmanaged => Item->Append(data);
 
-    /// <inheritdoc />
-    public void Dispose() => Item->Unlock();
+    /// <summary>
+    ///     Releases the lock on the item. Calling this again on the same instance does nothing.
+    /// </summary>
+    /// <remarks>
+    ///     This is a struct: copies share the item but not this state, so dispose only one of them.
+    /// </remarks>
+    public void Dispose()
+    {
+        // Clear the pointer so a second Dispose cannot release a lock that a later user now holds.
+        var item = Item;
+        Item = null;
+        if (item != null)
+            item->Unlock();
+    }
 }

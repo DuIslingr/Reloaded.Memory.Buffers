@@ -66,4 +66,22 @@ public unsafe class SafeLocatorItemTests
         (*(int*)first).Should().Be(111);
         (*(int*)second).Should().Be(222);
     }
+
+    [Fact]
+    public void Dispose_Twice_ShouldNotReleaseNextOwnersLock()
+    {
+        // Arrange
+        var buffer = stackalloc byte[16];
+        var locatorItem = new LocatorItem((nuint)buffer, 16);
+        locatorItem.TryLock();
+        var first = new SafeLocatorItem(&locatorItem);
+
+        // Act: first owner releases, a new owner takes the item, first owner disposes again.
+        first.Dispose();
+        locatorItem.TryLock().Should().BeTrue();
+        first.Dispose();
+
+        // Assert
+        locatorItem.IsTaken.Should().BeTrue();
+    }
 }
