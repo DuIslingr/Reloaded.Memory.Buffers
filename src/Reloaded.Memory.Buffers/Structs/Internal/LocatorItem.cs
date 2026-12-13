@@ -161,6 +161,7 @@ internal struct LocatorItem
     {
         var address = (T*)(BaseAddress + Position);
         *address = data;
+        Position += (uint)sizeof(T);
         return (nuint)address;
     }
 }

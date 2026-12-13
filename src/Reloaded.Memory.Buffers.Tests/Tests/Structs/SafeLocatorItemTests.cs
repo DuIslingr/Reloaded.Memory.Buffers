@@ -45,4 +45,25 @@ public unsafe class SafeLocatorItemTests
         int* ptr = (int*)address;
         (*ptr).Should().Be(testData);
     }
+
+    [Fact]
+    public void AppendBlittableData_ShouldAdvancePosition()
+    {
+        const int length = 8;
+
+        // Arrange
+        var buffer = stackalloc byte[length];
+        var locatorItem = new LocatorItem((nuint)buffer, length);
+        var safeLocatorItem = new SafeLocatorItem(&locatorItem);
+
+        // Act
+        nuint first = safeLocatorItem.Append(111);
+        nuint second = safeLocatorItem.Append(222);
+
+        // Assert
+        second.Should().Be(first + sizeof(int));
+        locatorItem.Position.Should().Be((uint)(sizeof(int) * 2));
+        (*(int*)first).Should().Be(111);
+        (*(int*)second).Should().Be(222);
+    }
 }
