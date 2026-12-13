@@ -124,6 +124,14 @@ impl LocatorHeaderFinder {
         LAST_FIND_REASON.with(|x| x.get())
     }
 
+    /// Serialises tests that use the process-wide locator. Some of them reset it, which unmaps the
+    /// header other tests are still using, so they can't run in parallel with each other.
+    #[cfg(test)]
+    pub(crate) fn lock_for_test() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[cfg(unix)]
     #[cfg(not(feature = "all_private"))]
     fn cleanup() {
@@ -353,6 +361,7 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[cfg(not(feature = "all_private"))]
     fn find_should_return_address_when_previously_exists() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         unsafe {
             LocatorHeaderFinder::reset();
 
@@ -373,6 +382,7 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[cfg(not(feature = "all_private"))]
     fn find_should_wait_for_the_creator_to_finish_initialising() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         unsafe {
             LocatorHeaderFinder::reset();
 
@@ -395,6 +405,7 @@ mod tests {
 
     #[test]
     fn find_should_return_address_when_created() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         unsafe {
             LocatorHeaderFinder::reset();
 
@@ -408,6 +419,7 @@ mod tests {
 
     #[test]
     fn find_should_return_cached_address_when_called_twice() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         unsafe {
             LocatorHeaderFinder::reset();
 
@@ -429,6 +441,7 @@ mod tests {
 
     #[test]
     fn find_should_create_one_locator_for_concurrent_callers() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         unsafe {
             LocatorHeaderFinder::reset();
         }
@@ -446,6 +459,7 @@ mod tests {
     #[cfg(unix)]
     #[cfg(not(feature = "all_private"))]
     fn cleanup_removes_abandoned_files_from_the_scanned_directory() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         use std::os::unix::io::AsRawFd;
 
         let directory = std::env::temp_dir().join(format!(
@@ -477,6 +491,7 @@ mod tests {
     // different, so you'll need to adjust it to match your requirements.
     #[test]
     fn find_should_initialize_correctly_when_created() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         unsafe {
             LocatorHeaderFinder::reset();
 

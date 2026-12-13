@@ -257,6 +257,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn allocate_private_memory_in_2gib() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let mut settings = BufferAllocatorSettings::new();
         settings.min_address = 0;
         settings.max_address = std::i32::MAX as usize;
@@ -270,6 +271,7 @@ mod tests {
 
     #[test]
     fn allocate_private_memory_up_to_max_address() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let mut settings = BufferAllocatorSettings::new();
         settings.min_address = get_sys_info().max_address / 2;
         settings.max_address = get_sys_info().max_address;
@@ -284,6 +286,7 @@ mod tests {
     /// Baseline test to ensure that the buffer get logic is ok.
     #[test]
     fn get_buffer_baseline() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -302,6 +305,7 @@ mod tests {
 
     #[test]
     fn test_append_unaligned() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -332,6 +336,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn memory_is_executable_x64() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -363,6 +368,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn memory_is_executable_aarch64() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -398,6 +404,7 @@ mod tests {
     #[case(128)]
     #[case(256)]
     fn get_buffer_aligned_test(#[case] alignment: u32) {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -427,6 +434,7 @@ mod tests {
 
     #[test]
     fn get_buffer_aligned_should_reject_size_overflow() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: 0,
             max_address: get_sys_info().max_address,
@@ -438,6 +446,7 @@ mod tests {
 
     #[test]
     fn allocate_private_memory_should_reject_sizes_too_large_to_round() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let mut settings = BufferAllocatorSettings::new();
         settings.size = u32::MAX;
 
@@ -447,6 +456,7 @@ mod tests {
     // This works on MacOS, I just don't know what to use as a consistent address for this test.
     #[test]
     fn get_buffer_with_proximity() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         const SIZE: usize = 4096;
         let base_address = get_sys_info().max_address - (std::i32::MAX as usize);
 
