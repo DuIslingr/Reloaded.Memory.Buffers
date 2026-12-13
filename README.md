@@ -76,7 +76,7 @@ var settings = new BufferSearchSettings()
 using var item = Buffers.GetBuffer(settings);
 
 // Write some data, get pointer back.
-var ptr = item->Append(data); 
+var ptr = item.Append(data); 
 ```
 
 ### Get A Buffer (With Proximity)
@@ -90,7 +90,7 @@ var settings = BufferSearchSettings.FromProximity(int.MaxValue, (nuint)0x1400000
 using var item = Buffers.GetBuffer(settings);
 
 // Write some data, get pointer back.
-var ptr = item->Append(data); 
+var ptr = item.Append(data); 
 ```
 
 ### Allocate Memory
