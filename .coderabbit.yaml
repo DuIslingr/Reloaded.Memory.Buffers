@@ -1,0 +1,7 @@
+# CodeRabbit: review each new pull request once automatically; pushes to an open
+# pull request are not re-reviewed unless someone comments "@coderabbitai review".
+reviews:
+  auto_review:
+    enabled: true
+    auto_incremental_review: false
+    drafts: false
