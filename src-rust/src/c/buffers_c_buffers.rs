@@ -305,7 +305,7 @@ pub unsafe extern "C" fn overwrite_allocated_code(source: *const u8, target: *mu
     disable_write_xor_execute(target, size);
     copy_nonoverlapping(source, target, size);
     restore_write_xor_execute(target, size);
-    clear_instruction_cache(target, source.wrapping_add(size));
+    clear_instruction_cache(target, target.wrapping_add(size));
 }
 
 /// Call this method in order to safely be able to overwrite existing code that was
@@ -340,7 +340,7 @@ pub extern "C" fn overwrite_allocated_code_ex(
     disable_write_xor_execute(target, size);
     callback(source, target, size);
     restore_write_xor_execute(target, size);
-    clear_instruction_cache(target, source.wrapping_add(size));
+    clear_instruction_cache(target, target.wrapping_add(size));
 }
 
 #[cfg(test)]
