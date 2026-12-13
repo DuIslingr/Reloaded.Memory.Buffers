@@ -32,10 +32,12 @@ use {
 #[repr(C)]
 pub struct PrivateAllocation {
     /// Address of the buffer in memory.
-    pub base_address: NonNull<u8>,
+    ///
+    /// Only null in the placeholder value of a failed C `AllocationResult`.
+    base_address: *mut u8,
 
     /// Exact size of allocated data.
-    pub size: usize,
+    size: usize,
 
     /// Id of the process where allocation is made.
     _this_process_id: u32,
@@ -59,9 +61,15 @@ impl PrivateAllocation {
     /// If the current process id is equal to the actual process id, it uses the local process
     /// deallocation logic, otherwise it uses the external process deallocation logic. The external
     /// process memory management is not implemented in this example.
-    pub fn new(base_address: NonNull<u8>, size: usize, process_id: u32) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// The result takes ownership of the memory and frees it when dropped, so `base_address` and `size`
+    /// must describe a whole allocation made by this library's allocator (VirtualAlloc(Ex) on Windows,
+    /// mmap on Linux, mach_vm_allocate on macOS) in process `process_id`, which nothing else frees.
+    pub unsafe fn new(base_address: NonNull<u8>, size: usize, process_id: u32) -> Self {
         Self {
-            base_address,
+            base_address: base_address.as_ptr(),
             size,
             _this_process_id: process_id,
         }
@@ -72,8 +80,12 @@ impl PrivateAllocation {
     /// # Returns
     ///
     /// Returns the base address of the allocation.
+    ///
+    /// # Panics
+    ///
+    /// If called on the empty placeholder in a failed C `AllocationResult`.
     pub fn base_address(&self) -> NonNull<u8> {
-        self.base_address
+        NonNull::new(self.base_address).expect("PrivateAllocation is empty")
     }
 
     /// Gets the size of the allocation.
@@ -86,14 +98,13 @@ impl PrivateAllocation {
     }
 
     /// Returns an empty allocation, intended to be used as a non-result when an error is present.
+    /// Dropping it does nothing.
     #[cfg(feature = "c_exports")]
     pub(crate) fn null() -> Self {
-        unsafe {
-            Self {
-                base_address: NonNull::new_unchecked(null_mut()),
-                size: Default::default(),
-                _this_process_id: Default::default(),
-            }
+        Self {
+            base_address: null_mut(),
+            size: Default::default(),
+            _this_process_id: Default::default(),
         }
     }
 
@@ -106,8 +117,7 @@ impl PrivateAllocation {
             #[cfg(feature = "external_processes")]
             {
                 if self._this_process_id == get_sys_info().this_process_id {
-                    let result =
-                        VirtualFree(self.base_address.as_ptr() as *mut c_void, 0, MEM_RELEASE);
+                    let result = VirtualFree(self.base_address as *mut c_void, 0, MEM_RELEASE);
                     if result == 0 {
                         // "Failed to free memory on Windows"
                     }
@@ -116,7 +126,7 @@ impl PrivateAllocation {
                         ProcessHandle::open_process(self._this_process_id, PROCESS_VM_OPERATION);
                     let result = VirtualFreeEx(
                         process_handle.get_handle(),
-                        self.base_address.as_ptr() as *mut c_void,
+                        self.base_address as *mut c_void,
                         0,
                         MEM_RELEASE,
                     );
@@ -128,7 +138,7 @@ impl PrivateAllocation {
 
             #[cfg(not(feature = "external_processes"))]
             {
-                let result = VirtualFree(self.base_address.as_ptr() as *mut c_void, 0, MEM_RELEASE);
+                let result = VirtualFree(self.base_address as *mut c_void, 0, MEM_RELEASE);
                 if result == 0 {
                     // "Failed to free memory on Windows"
                 }
@@ -143,7 +153,7 @@ impl PrivateAllocation {
             if self._this_process_id == get_sys_info().this_process_id {
                 let result = mach_vm_deallocate(
                     mach_task_self(),
-                    self.base_address.as_ptr() as mach_vm_address_t,
+                    self.base_address as mach_vm_address_t,
                     self.size as mach_vm_size_t,
                 );
                 if result != KERN_SUCCESS {
@@ -162,7 +172,7 @@ impl PrivateAllocation {
 
         unsafe {
             if self._this_process_id == get_sys_info().this_process_id {
-                let result = libc::munmap(self.base_address.as_ptr() as *mut c_void, self.size);
+                let result = libc::munmap(self.base_address as *mut c_void, self.size);
                 if result != 0 {
                     // Failed to free memory on Linux
                 }
@@ -179,7 +189,7 @@ impl PrivateAllocation {
         let _map = unsafe {
             MmapOptions::new(self.size)
                 .unwrap()
-                .with_address(self.base_address.as_ptr() as usize)
+                .with_address(self.base_address as usize)
                 .map_from_existing()
                 .unwrap()
         };
@@ -191,6 +201,11 @@ impl PrivateAllocation {
 impl Drop for PrivateAllocation {
     /// Frees the allocated memory when the `PrivateAllocation` instance is dropped.
     fn drop(&mut self) {
+        // The placeholder in a failed C `AllocationResult` owns nothing.
+        if self.base_address.is_null() {
+            return;
+        }
+
         #[cfg(target_os = "windows")]
         return PrivateAllocation::drop_windows(self);
 
@@ -218,11 +233,13 @@ mod tests {
         settings.max_address = get_sys_info().max_address;
 
         let alloc = buffer_allocator::allocate(&mut settings).unwrap();
-        let result = PrivateAllocation::new(
-            NonNull::<u8>::new(alloc.base_address.value as *mut u8).unwrap(),
-            alloc.size as usize,
-            get_sys_info().this_process_id,
-        );
+        let result = unsafe {
+            PrivateAllocation::new(
+                NonNull::<u8>::new(alloc.base_address.value as *mut u8).unwrap(),
+                alloc.size as usize,
+                get_sys_info().this_process_id,
+            )
+        };
 
         assert_ne!(result.base_address().as_ptr() as usize, 0);
         assert!(result.size() >= 4096);

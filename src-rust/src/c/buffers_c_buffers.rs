@@ -172,22 +172,26 @@ pub extern "C" fn buffers_get_buffer(settings: &BufferSearchSettings) -> GetBuff
 }
 
 /// Frees an error string returned from the library.
+///
+/// # Safety
+///
+/// `s` must be null or an error string returned by this library that has not been freed yet.
 #[no_mangle]
-pub extern "C" fn free_string(s: *mut c_char) {
-    unsafe {
-        if s.is_null() {
-            return;
-        }
-        mem::drop(CString::from_raw(s));
-    };
+pub unsafe extern "C" fn free_string(s: *mut c_char) {
+    if s.is_null() {
+        return;
+    }
+    mem::drop(CString::from_raw(s));
 }
 
 /// Frees an error string returned from the library.
+///
+/// # Safety
+///
+/// `item` must be a locator item returned by this library, whose lock the caller holds.
 #[no_mangle]
-pub extern "C" fn free_locator_item(item: *mut LocatorItem) {
-    unsafe {
-        (*item).unlock();
-    }
+pub unsafe extern "C" fn free_locator_item(item: *mut LocatorItem) {
+    (*item).unlock();
 }
 
 /// Frees a private allocation returned from the library.
@@ -197,8 +201,12 @@ pub extern "C" fn free_private_allocation(item: PrivateAllocation) {
 }
 
 /// Frees an allocation result returned from the 'buffers' operation.
+///
+/// # Safety
+///
+/// `item` must be a result returned by this library that has not been freed yet.
 #[no_mangle]
-pub extern "C" fn free_allocation_result(item: AllocationResult) {
+pub unsafe extern "C" fn free_allocation_result(item: AllocationResult) {
     if item.is_ok {
         free_private_allocation(item.ok);
     } else {
@@ -207,8 +215,12 @@ pub extern "C" fn free_allocation_result(item: AllocationResult) {
 }
 
 /// Frees a get buffer result returned from the 'buffers' operation.
+///
+/// # Safety
+///
+/// `item` must be a result returned by this library that has not been freed yet.
 #[no_mangle]
-pub extern "C" fn free_get_buffer_result(item: GetBufferResult) {
+pub unsafe extern "C" fn free_get_buffer_result(item: GetBufferResult) {
     if item.is_ok {
         free_locator_item(item.ok);
     } else {
@@ -358,8 +370,8 @@ mod tests {
         let result = buffers_allocate_private_memory(&mut settings);
         assert!(result.is_ok);
 
-        assert!(result.ok.size >= settings.size as usize);
-        free_allocation_result(result);
+        assert!(result.ok.size() >= settings.size as usize);
+        unsafe { free_allocation_result(result) };
     }
 
     #[test]
@@ -371,8 +383,20 @@ mod tests {
         let result = buffers_allocate_private_memory(&mut settings);
         assert!(result.is_ok);
 
-        assert!(result.ok.size >= settings.size as usize);
-        free_allocation_result(result);
+        assert!(result.ok.size() >= settings.size as usize);
+        unsafe { free_allocation_result(result) };
+    }
+
+    #[test]
+    fn allocate_private_memory_failure_returns_an_error() {
+        let mut settings = BufferAllocatorSettings::new();
+        settings.min_address = 0;
+        settings.max_address = 10; // Nothing fits here.
+
+        let result = buffers_allocate_private_memory(&mut settings);
+        assert!(!result.is_ok);
+        assert!(!result.err.is_null());
+        unsafe { free_allocation_result(result) };
     }
 
     /// Baseline test to ensure that the buffer get logic is ok.
@@ -413,11 +437,11 @@ mod tests {
         if result.is_ok {
             // Check that the address is aligned as expected.
             assert_eq!(
-                crate::c::buffers_c_locatoritem::locatoritem_min_address(result.ok)
+                unsafe { crate::c::buffers_c_locatoritem::locatoritem_min_address(result.ok) }
                     % alignment as usize,
                 0
             );
-            free_get_buffer_result(result);
+            unsafe { free_get_buffer_result(result) };
         } else {
             // Handle the error (just print here).
             println!("Error getting buffer: {:?}", result.err);
@@ -443,10 +467,12 @@ mod tests {
 
         assert!(result.is_ok);
 
-        assert!(locatoritem_bytes_left(result.ok) >= SIZE as u32);
+        unsafe {
+            assert!(locatoritem_bytes_left(result.ok) >= SIZE as u32);
 
-        let offset = (locatoritem_min_address(result.ok) as i64 - base_address as i64).abs();
-        assert!(offset < (i32::MAX as i64));
-        free_get_buffer_result(result);
+            let offset = (locatoritem_min_address(result.ok) as i64 - base_address as i64).abs();
+            assert!(offset < (i32::MAX as i64));
+            free_get_buffer_result(result);
+        }
     }
 }

@@ -9,7 +9,9 @@ use core::cell::Cell;
 /// Unsafe.
 #[repr(C)]
 pub struct SafeLocatorItem {
-    pub item: Cell<*mut LocatorItem>,
+    /// The locked item. Not public: dropping releases its lock, so it must point at an item this
+    /// value has locked.
+    pub(crate) item: Cell<*mut LocatorItem>,
 }
 
 impl SafeLocatorItem {
@@ -18,6 +20,14 @@ impl SafeLocatorItem {
         Self {
             item: Cell::new(item),
         }
+    }
+
+    /// Returns the locked item, e.g. to read its address or remaining space.
+    ///
+    /// The pointer is valid while this value is alive. Do not unlock the item through it; dropping
+    /// this value does that.
+    pub fn item(&self) -> *const LocatorItem {
+        self.item.get()
     }
 
     /// Appends the code to this buffer.

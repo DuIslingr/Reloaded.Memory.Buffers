@@ -33,11 +33,15 @@ impl Buffers {
         settings: &mut BufferAllocatorSettings,
     ) -> Result<PrivateAllocation, BufferAllocationError> {
         let alloc = buffer_allocator::allocate(settings)?;
-        Ok(PrivateAllocation::new(
-            NonNull::new(alloc.base_address.value as *mut u8).unwrap(),
-            alloc.size as usize,
-            settings.target_process_id,
-        ))
+
+        // The allocator just made this allocation, in this process or the target one.
+        unsafe {
+            Ok(PrivateAllocation::new(
+                NonNull::new(alloc.base_address.value as *mut u8).unwrap(),
+                alloc.size as usize,
+                settings.target_process_id,
+            ))
+        }
     }
 
     /// Gets a buffer with user specified requirements and provided alignment.
@@ -261,7 +265,7 @@ mod tests {
         assert!(result.is_ok());
 
         let item = result.unwrap();
-        assert!(item.size >= settings.size as usize);
+        assert!(item.size() >= settings.size as usize);
     }
 
     #[test]
@@ -274,7 +278,7 @@ mod tests {
         assert!(result.is_ok());
 
         let item = result.unwrap();
-        assert!(item.size >= settings.size as usize);
+        assert!(item.size() >= settings.size as usize);
     }
 
     /// Baseline test to ensure that the buffer get logic is ok.
