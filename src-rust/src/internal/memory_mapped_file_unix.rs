@@ -13,7 +13,7 @@ use libc::{
     c_int, c_uint, c_void, chmod, close, flock, fstat, ftruncate, getuid, lstat, mkdir, mmap,
     munmap, off_t, open, stat, unlink, EEXIST, EINTR, ENOENT, LOCK_EX, LOCK_NB, LOCK_SH,
     MAP_SHARED, O_CLOEXEC, O_CREAT, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE,
-    S_IFDIR, S_IFMT, S_IRWXU,
+    S_IFDIR, S_IFMT, S_IFREG, S_IRWXU,
 };
 
 use crate::internal::memory_mapped_file::MemoryMappedFile;
@@ -161,9 +161,9 @@ unsafe fn open_or_create(path: &CStr) -> Result<(c_int, bool), &'static str> {
             return Err("Failed to open the shared memory file.");
         }
 
-        // A file whose creator has exited (for example an earlier process with our PID, whose
-        // header points into that process) is replaced.
-        if !is_abandoned(fd) {
+        // A file we did not create, or one whose creator has exited (for example an earlier
+        // process with our PID, whose header points into that process), is replaced.
+        if is_owned_by_us(fd, S_IFREG) && !is_abandoned(fd) {
             return Ok((fd, true));
         }
 
@@ -179,6 +179,18 @@ unsafe fn open_or_create(path: &CStr) -> Result<(c_int, bool), &'static str> {
 pub(crate) unsafe fn is_abandoned(fd: c_int) -> bool {
     // Errors other than "locked" (e.g. a file system without flock) keep the file.
     flock(fd, LOCK_EX | LOCK_NB) == 0
+}
+
+/// Returns true if the open file is of type `file_type` (`S_IFREG`, `S_IFDIR`) and owned by the
+/// current user.
+unsafe fn is_owned_by_us(fd: c_int, file_type: libc::mode_t) -> bool {
+    let mut file_info = MaybeUninit::<stat>::uninit();
+    if fstat(fd, file_info.as_mut_ptr()) != 0 {
+        return false;
+    }
+
+    let file_info = file_info.assume_init();
+    file_info.st_mode & S_IFMT == file_type && file_info.st_uid == getuid()
 }
 
 /// Maps `length` bytes of the file, first growing it to that length if needed.
@@ -244,10 +256,27 @@ unsafe fn ensure_private_directory(base_dir: &str) -> Result<(), &'static str> {
         }
     }
 
-    // Only we can create entries in the private directory, so this one needs no further checks.
+    // The per-user directory may have been writable by others before the chmod above, so check
+    // an existing locator directory too; locator files are checked when they are opened.
     let c_base_dir = CString::new(base_dir).map_err(|_| "Invalid locator directory.")?;
-    if mkdir(c_base_dir.as_ptr(), S_IRWXU) != 0 && errno().0 != EEXIST {
-        return Err("Failed to create the locator directory.");
+    if mkdir(c_base_dir.as_ptr(), S_IRWXU) != 0 {
+        if errno().0 != EEXIST {
+            return Err("Failed to create the locator directory.");
+        }
+
+        let mut dir_info = MaybeUninit::<stat>::uninit();
+        if lstat(c_base_dir.as_ptr(), dir_info.as_mut_ptr()) != 0 {
+            return Err("Failed to query the locator directory.");
+        }
+
+        let dir_info = dir_info.assume_init();
+        if dir_info.st_mode & S_IFMT != S_IFDIR || dir_info.st_uid != getuid() {
+            return Err("The locator directory is not a directory owned by the current user.");
+        }
+
+        if dir_info.st_mode & 0o077 != 0 && chmod(c_base_dir.as_ptr(), S_IRWXU) != 0 {
+            return Err("Failed to restrict permissions of the locator directory.");
+        }
     }
 
     Ok(())
