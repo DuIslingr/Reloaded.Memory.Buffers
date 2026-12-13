@@ -1,9 +1,16 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
 using FluentAssertions;
+using Reloaded.Memory.Buffers.Native;
 using Reloaded.Memory.Buffers.Internal;
 using Reloaded.Memory.Buffers.Structs.Internal;
 using Reloaded.Memory.Buffers.Utilities;
 using Xunit;
+
+#pragma warning disable CA1416 // Unix-only tests return early on Windows.
 
 namespace Reloaded.Memory.Buffers.Tests.Tests;
 
@@ -73,5 +80,101 @@ public unsafe class BufferLocatorTests
         secondReason.Should().Be(LocatorHeaderFinder.FindReason.Cached);
 
         ((nuint)firstAddress).Should().Be((nuint)secondAddress);
+    }
+
+    [Fact]
+    public void OpenOrCreate_ShouldElectSingleCreator_WhenRacing()
+    {
+        const int threadCount = 8;
+        for (int round = 0; round < 20; round++)
+        {
+            var maps = new IMemoryMappedFile[threadCount];
+            var errors = new List<Exception>();
+            using var barrier = new Barrier(threadCount);
+            var threads = Enumerable.Range(0, threadCount).Select(x => new Thread(() =>
+            {
+                barrier.SignalAndWait();
+                try { maps[x] = LocatorHeaderFinder.OpenOrCreateMemoryMappedFile(); }
+                catch (Exception e) { lock (errors) errors.Add(e); }
+            })).ToArray();
+
+            foreach (var thread in threads) thread.Start();
+            foreach (var thread in threads) thread.Join();
+
+            try
+            {
+                errors.Should().BeEmpty();
+                maps.Count(x => x is { AlreadyExisted: false }).Should().Be(1);
+            }
+            finally
+            {
+                // Joiners first, so the creator's view (and on Unix, its file) goes last.
+                foreach (var map in maps.Where(x => x is { AlreadyExisted: true })) map.Dispose();
+                foreach (var map in maps.Where(x => x is { AlreadyExisted: false })) map.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public void Find_ShouldIgnoreLocatorLeftByEarlierProcess()
+    {
+        if (Polyfills.IsWindows())
+            return; // Named mappings die with their process on Windows.
+
+        // Arrange: a locator file with our PID that predates this process, pointing at garbage.
+        var path = Path.Combine(UnixMemoryMappedFile.BaseDir, $"Reloaded.Memory.Buffers.MemoryBuffer, PID {Polyfills.GetProcessId()}");
+        using (var map = LocatorHeaderFinder.OpenOrCreateMemoryMappedFile())
+        {
+            ((LocatorHeader*)map.Data)->ThisAddress = (LocatorHeader*)0x1234;
+            File.Copy(path, path + ".stale");
+        }
+
+        File.Move(path + ".stale", path);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-1));
+
+        // Act
+        LocatorHeader* address = LocatorHeaderFinder.Find(out LocatorHeaderFinder.FindReason reason);
+
+        // Assert
+        reason.Should().Be(LocatorHeaderFinder.FindReason.Created);
+        ((nuint)address).Should().NotBe((nuint)0x1234);
+        ((nuint)LocatorHeader.ReadThisAddress(address)).Should().Be((nuint)address);
+        LocatorHeaderFinder.Reset();
+    }
+
+    [Fact]
+    public void BaseDir_ShouldBePrivateToUser()
+    {
+        if (Polyfills.IsWindows())
+            return;
+
+        using var map = LocatorHeaderFinder.OpenOrCreateMemoryMappedFile();
+        var userDir = Path.GetDirectoryName(UnixMemoryMappedFile.BaseDir)!;
+        userDir.Should().EndWith($".reloaded-{Posix.getuid()}");
+#if NET7_0_OR_GREATER
+        File.GetUnixFileMode(userDir).Should().Be(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+#endif
+    }
+
+    [Fact]
+    public void CleanupPosix_ShouldDeleteFullPathOfDeadProcessFiles()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            // PID that cannot belong to a running process.
+            var stale = Path.Combine(directory, $"Reloaded.Memory.Buffers.MemoryBuffer, PID {int.MaxValue}");
+            File.WriteAllText(stale, "");
+
+            var deleted = new List<string>();
+            LocatorHeaderFinder.CleanupPosix(directory, deleted.Add);
+
+            deleted.Should().Equal(stale);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
     }
 }

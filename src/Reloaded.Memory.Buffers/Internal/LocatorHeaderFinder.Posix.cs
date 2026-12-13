@@ -21,17 +21,22 @@ internal static partial class LocatorHeaderFinder
 #pragma warning disable CA1416
         if (Polyfills.IsMacOS() || Polyfills.IsLinux())
         {
-            CleanupPosix(UnixMemoryMappedFile.BaseDir, (path) =>
+            // Best effort: a failure here must not stop the caller from using the locator it just created.
+            try
             {
-                try { File.Delete(path); }
-                catch (Exception) { /* Ignored */ }
-            });
+                CleanupPosix(UnixMemoryMappedFile.BaseDir, (path) =>
+                {
+                    try { File.Delete(path); }
+                    catch (Exception) { /* Ignored */ }
+                });
+            }
+            catch (Exception) { /* Ignored */ }
         }
 #pragma warning restore RCS1075
 #pragma warning restore CA1416
     }
 
-    private static void CleanupPosix(string mmfDirectory, Action<string> deleteFile)
+    internal static void CleanupPosix(string mmfDirectory, Action<string> deleteFile)
     {
         const string memoryMappedFilePrefix = "Reloaded.Memory.Buffers.MemoryBuffer, PID ";
         var files = Directory.EnumerateFiles(mmfDirectory);
@@ -49,7 +54,7 @@ internal static partial class LocatorHeaderFinder
 
             // Check if the process is still running
             if (!IsProcessRunning(pid))
-                deleteFile(fileName);
+                deleteFile(file);
         }
     }
 
