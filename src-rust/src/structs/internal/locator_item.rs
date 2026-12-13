@@ -9,16 +9,19 @@ use core::ptr::copy_nonoverlapping;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 /// Individual item in the locator.
+///
+/// The field order is part of the shared locator layout (see the buffer locator specification):
+/// other implementations, such as the C# library, read and write the same items in the same process.
 #[repr(C)]
 pub struct LocatorItem {
     /// Address of the buffer in memory.
     pub base_address: Unaligned<usize>,
+    /// True if this item is locked, else false.
+    pub is_taken: AtomicI32,
     /// Size of the data in memory.
     pub size: u32,
     /// Current position of the buffer.
     pub position: u32,
-    /// True if this item is locked, else false.
-    pub is_taken: AtomicI32,
 }
 
 impl LocatorItem {
@@ -230,10 +233,11 @@ mod tests {
 
     #[test]
     fn is_correct_size() {
+        // Offsets from the buffer locator specification: base address, is taken, size, position.
         assert_eq!(0, offset_of!(LocatorItem, base_address));
-        assert_eq!(size_of::<usize>(), offset_of!(LocatorItem, size));
-        assert_eq!(size_of::<usize>() + 4, offset_of!(LocatorItem, position));
-        assert_eq!(size_of::<usize>() + 8, offset_of!(LocatorItem, is_taken));
+        assert_eq!(size_of::<usize>(), offset_of!(LocatorItem, is_taken));
+        assert_eq!(size_of::<usize>() + 4, offset_of!(LocatorItem, size));
+        assert_eq!(size_of::<usize>() + 8, offset_of!(LocatorItem, position));
 
         let struct_size = if size_of::<usize>() == 4 { 16 } else { 20 };
         let size = size_of::<LocatorItem>();
