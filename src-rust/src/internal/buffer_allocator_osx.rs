@@ -33,13 +33,14 @@ pub fn allocate_osx(
             while current_address <= max_address {
                 let mut actual_address = current_address;
                 let mut available_size: u64 = 0;
-                let region_info = vm_region_basic_info_data_64_t::default();
+                // The kernel writes into this, so it needs a pointer derived from a mutable borrow.
+                let mut region_info = vm_region_basic_info_data_64_t::default();
                 let kr = mach_vm_region(
                     self_task,
                     &mut actual_address,
                     &mut available_size,
                     vm_region::VM_REGION_BASIC_INFO_64,
-                    &region_info as *const mach::vm_region::vm_region_basic_info_64 as *mut i32,
+                    &mut region_info as *mut mach::vm_region::vm_region_basic_info_64 as *mut i32,
                     &mut count,
                     &mut object_name,
                 );
