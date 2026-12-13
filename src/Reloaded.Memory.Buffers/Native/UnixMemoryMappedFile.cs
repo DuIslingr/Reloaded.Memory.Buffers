@@ -1,7 +1,7 @@
-using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
+using Reloaded.Memory.Buffers.Utilities;
 #if NET5_0_OR_GREATER
 using System.Runtime.Versioning;
 #endif
@@ -18,12 +18,6 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     private const int EEXIST = 17; // Same value on Linux and macOS.
     private const uint PrivateDirectoryMode = 0x1C0; // 0700
     private const int MaxOpenAttempts = 4;
-
-    /// <summary>
-    ///     A file older than the start of this process by more than this cannot have been created by it.
-    ///     The margin absorbs the coarse resolution of the process start time.
-    /// </summary>
-    private static readonly TimeSpan StaleFileMargin = TimeSpan.FromSeconds(1);
 
     /// <summary>
     ///     Directory holding the per-process locator files. Private to the current user (mode 0700), so other
@@ -54,8 +48,11 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
         try
         {
             EnsurePrivateDirectory(BaseDir);
-            _stream = OpenOrCreate(_filePath, out var alreadyExisted);
-            AlreadyExisted = alreadyExisted;
+            using (LockDirectory(BaseDir))
+            {
+                _stream = OpenOrCreate(_filePath, out var alreadyExisted);
+                AlreadyExisted = alreadyExisted;
+            }
 
             // A creator that has not resized the file yet leaves it shorter than the mapping;
             // resizing to the same length is harmless for both.
@@ -97,14 +94,9 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
             return;
 
         _disposed = true;
-        if (disposing)
-        {
-            _view?.Dispose();
-            _memoryMappedFile?.Dispose();
-            _stream?.Dispose();
-        }
 
-        // Only the creator removes the file, and only once.
+        // Only the creator removes the file, and only once. It does so while its stream still holds the
+        // file's lock, so nothing can replace the file in between and have the replacement removed instead.
         if (_stream != null && !AlreadyExisted)
         {
 #pragma warning disable RCS1075
@@ -112,27 +104,55 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
             catch (Exception) { /* Ignored */ }
 #pragma warning restore RCS1075
         }
+
+        if (disposing)
+        {
+            _view?.Dispose();
+            _memoryMappedFile?.Dispose();
+            _stream?.Dispose();
+        }
     }
 
     /// <summary>
-    ///     Opens the locator file, creating it if needed. Creation is exclusive (O_EXCL), so only one library
-    ///     instance in this process becomes the creator. A file left behind by an earlier process that had the
-    ///     same PID is removed and created anew, so its stale header address is never used.
+    ///     Opens the locator file, creating it if needed. Call with <see cref="LockDirectory" /> held.
     /// </summary>
     /// <param name="filePath">Full path of the locator file.</param>
     /// <param name="alreadyExisted">Receives false if this call created the file.</param>
+    /// <exception cref="IOException">The file could not be created, opened or locked.</exception>
+    /// <remarks>
+    ///     Creation is exclusive (O_EXCL), so only one library instance in this process becomes the creator.
+    ///     The creator holds a shared flock on the file for as long as it keeps it open, so a file nobody holds
+    ///     a lock on was left behind by a process that exited (possibly an earlier one with our PID, whose
+    ///     header points into that process); it is removed and created anew. The Rust library follows the
+    ///     same protocol under the same lock.
+    /// </remarks>
     private static FileStream OpenOrCreate(string filePath, out bool alreadyExisted)
     {
         for (int attempt = 0; ; attempt++)
         {
+            FileStream? created = null;
             try
             {
-                alreadyExisted = false;
-                return new FileStream(filePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+                created = new FileStream(filePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
             }
             catch (IOException) when (attempt < MaxOpenAttempts)
             {
                 // Most likely the file exists; opening it tells us for sure.
+            }
+
+            if (created != null)
+            {
+                // Marks the file as in use for as long as this stream stays open.
+                if (Posix.flock(GetDescriptor(created), Posix.LOCK_SH) != 0)
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    created.Dispose();
+                    File.Delete(filePath);
+                    throw new IOException($"Failed to lock '{filePath}' (errno {error}).");
+                }
+
+                alreadyExisted = false;
+                return created;
             }
 
             FileStream stream;
@@ -146,7 +166,7 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
                 continue;
             }
 
-            if (!IsFromEarlierProcess(filePath))
+            if (!IsAbandoned(GetDescriptor(stream)))
             {
                 alreadyExisted = true;
                 return stream;
@@ -158,19 +178,63 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
         }
     }
 
-    private static bool IsFromEarlierProcess(string filePath)
+    /// <summary>
+    ///     Takes an exclusive flock on <paramref name="directory" />, held until the result is disposed.
+    /// </summary>
+    /// <remarks>
+    ///     Held while locator files are classified, removed and created, and during cleanup, so these can't
+    ///     interleave between library instances. The Rust library locks the same directory.
+    /// </remarks>
+    /// <param name="directory">The directory to lock.</param>
+    /// <exception cref="IOException">The directory could not be opened or locked.</exception>
+    internal static DirectoryLock LockDirectory(string directory)
     {
-        try
+        var fd = Posix.open(directory, OpenCloseOnExec);
+        if (fd < 0)
+            throw new IOException($"Failed to open '{directory}' (errno {Marshal.GetLastWin32Error()}).");
+
+        while (Posix.flock(fd, Posix.LOCK_EX) != 0)
         {
-            using var process = Process.GetCurrentProcess();
-            var processStart = process.StartTime.ToUniversalTime();
-            return File.GetLastWriteTimeUtc(filePath) < processStart - StaleFileMargin;
+            var error = Marshal.GetLastWin32Error();
+            if (error == Posix.EINTR)
+                continue;
+
+            Posix.close(fd);
+            throw new IOException($"Failed to lock '{directory}' (errno {error}).");
         }
-        catch (Exception)
-        {
-            // Can't tell; keep the previous behaviour of trusting the file.
-            return false;
-        }
+
+        return new DirectoryLock(fd);
+    }
+
+    /// <summary>
+    ///     Returns true if no other open descriptor holds a lock on the file, i.e. the library instance that
+    ///     created it has closed it or exited. Call with <see cref="LockDirectory" /> held.
+    /// </summary>
+    /// <param name="fd">Descriptor of the file, opened by the caller.</param>
+    internal static bool IsAbandoned(int fd)
+    {
+        // Errors other than "locked" (e.g. a file system without flock) keep the file.
+        return Posix.flock(fd, Posix.LOCK_EX | Posix.LOCK_NB) == 0;
+    }
+
+    /// <summary>
+    ///     Opens <paramref name="path" /> read only, for <see cref="IsAbandoned" />. Returns -1 on failure.
+    /// </summary>
+    /// <param name="path">Full path of the file.</param>
+    internal static int OpenForLockCheck(string path) => Posix.open(path, OpenCloseOnExec);
+
+    // O_RDONLY (0) | O_CLOEXEC, so a child process can't inherit the descriptor and with it a lock.
+    private static int OpenCloseOnExec => Polyfills.IsMacOS() ? 0x1000000 : 0x80000;
+
+    private static int GetDescriptor(FileStream stream) => (int)stream.SafeFileHandle.DangerousGetHandle();
+
+    internal readonly struct DirectoryLock : IDisposable
+    {
+        private readonly int _fd;
+
+        public DirectoryLock(int fd) => _fd = fd;
+
+        public void Dispose() => Posix.close(_fd);
     }
 
     /// <summary>

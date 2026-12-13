@@ -121,7 +121,8 @@ public unsafe class BufferLocatorTests
         if (Polyfills.IsWindows())
             return; // Named mappings die with their process on Windows.
 
-        // Arrange: a locator file with our PID that predates this process, pointing at garbage.
+        // Arrange: a locator file with our PID that no library instance holds open (left by an earlier process),
+        // pointing at garbage.
         var path = Path.Combine(UnixMemoryMappedFile.BaseDir, $"Reloaded.Memory.Buffers.MemoryBuffer, PID {Polyfills.GetProcessId()}");
         using (var map = LocatorHeaderFinder.OpenOrCreateMemoryMappedFile())
         {
@@ -130,7 +131,6 @@ public unsafe class BufferLocatorTests
         }
 
         File.Move(path + ".stale", path);
-        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-1));
 
         // Act
         LocatorHeader* address = LocatorHeaderFinder.Find(out LocatorHeaderFinder.FindReason reason);
@@ -157,15 +157,21 @@ public unsafe class BufferLocatorTests
     }
 
     [Fact]
-    public void CleanupPosix_ShouldDeleteFullPathOfDeadProcessFiles()
+    public void CleanupPosix_ShouldDeleteFullPathOfAbandonedFilesOnly()
     {
+        if (Polyfills.IsWindows())
+            return;
+
         var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         try
         {
-            // PID that cannot belong to a running process.
+            // A file nobody holds open (its creator exited), and one whose creator still holds it locked.
             var stale = Path.Combine(directory, $"Reloaded.Memory.Buffers.MemoryBuffer, PID {int.MaxValue}");
+            var live = Path.Combine(directory, $"Reloaded.Memory.Buffers.MemoryBuffer, PID {Polyfills.GetProcessId()}");
             File.WriteAllText(stale, "");
+            using var liveStream = new FileStream(live, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            Posix.flock((int)liveStream.SafeFileHandle.DangerousGetHandle(), Posix.LOCK_SH).Should().Be(0);
 
             var deleted = new List<string>();
             LocatorHeaderFinder.CleanupPosix(directory, deleted.Add);

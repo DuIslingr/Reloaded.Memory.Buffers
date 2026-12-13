@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Reloaded.Memory.Buffers.Native;
 using Reloaded.Memory.Buffers.Utilities;
 using Posix = Reloaded.Memory.Buffers.Native.Posix;
@@ -36,39 +35,42 @@ internal static partial class LocatorHeaderFinder
 #pragma warning restore CA1416
     }
 
+    /// <summary>
+    ///     Removes locator files in <paramref name="mmfDirectory" /> that no library instance holds open any more,
+    ///     i.e. that were left behind by processes that exited without removing them.
+    /// </summary>
+    /// <remarks>
+    ///     Every creator keeps a lock on its file until it removes it, so an unlocked file belongs to a process
+    ///     that has exited, even if its PID has been reused since. Runs under the directory lock that creation
+    ///     takes too, so a file can't be replaced by a new locator between the check and its removal.
+    /// </remarks>
+    /// <param name="mmfDirectory">Directory holding the locator files.</param>
+    /// <param name="deleteFile">Deletes the file at the given full path.</param>
+    /// <exception cref="IOException">The directory could not be locked.</exception>
+#pragma warning disable CA1416 // Only called on Linux and macOS.
     internal static void CleanupPosix(string mmfDirectory, Action<string> deleteFile)
     {
         const string memoryMappedFilePrefix = "Reloaded.Memory.Buffers.MemoryBuffer, PID ";
-        var files = Directory.EnumerateFiles(mmfDirectory);
-
-        foreach (var file in files)
+        using var directoryLock = UnixMemoryMappedFile.LockDirectory(mmfDirectory);
+        foreach (var file in Directory.EnumerateFiles(mmfDirectory))
         {
-            var fileName = Path.GetFileName(file);
-            if (!fileName.StartsWith(memoryMappedFilePrefix))
+            if (!Path.GetFileName(file).StartsWith(memoryMappedFilePrefix, StringComparison.Ordinal))
                 continue;
 
-            // Extract PID from the file name
-            var pidStr = fileName.Substring(memoryMappedFilePrefix.Length);
-            if (!int.TryParse(pidStr, out var pid))
+            var fd = UnixMemoryMappedFile.OpenForLockCheck(file);
+            if (fd < 0)
                 continue;
 
-            // Check if the process is still running
-            if (!IsProcessRunning(pid))
-                deleteFile(file);
+            try
+            {
+                if (UnixMemoryMappedFile.IsAbandoned(fd))
+                    deleteFile(file);
+            }
+            finally
+            {
+                Posix.close(fd);
+            }
         }
     }
-
-    private static bool IsProcessRunning(int pid)
-    {
-        try
-        {
-            Process.GetProcessById(pid);
-            return true;
-        }
-        catch (ArgumentException)
-        {
-            // Process is not running
-            return false;
-        }
-    }
+#pragma warning restore CA1416
 }
