@@ -353,8 +353,8 @@ mod tests {
         ];
 
         unsafe {
-            let code_ptr = (*item.item.get()).base_address.value as *mut u8;
-            item.append_code(&code);
+            // The item may be reused and already hold code, so run what append_code wrote.
+            let code_ptr = item.append_code(&code);
 
             // Cast the buffer to a function pointer and execute it.
             let func: extern "C" fn() -> u64 = std::mem::transmute(code_ptr);
@@ -387,8 +387,8 @@ mod tests {
         ];
 
         unsafe {
-            let code_ptr = (*item.item.get()).base_address.value as *mut u8;
-            item.append_code(&code);
+            // The item may be reused and already hold code, so run what append_code wrote.
+            let code_ptr = item.append_code(&code);
 
             // Cast the buffer to a function pointer and execute it.
             let func: extern "C" fn() -> u64 = std::mem::transmute(code_ptr);
