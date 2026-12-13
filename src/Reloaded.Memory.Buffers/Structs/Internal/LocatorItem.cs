@@ -77,12 +77,11 @@ internal struct LocatorItem
     /// </summary>
     public void Lock()
     {
+        // SpinWait backs off by yielding and then sleeping after a few spins, so waiters do not burn a
+        // core while the holder runs a slow allocation (or has been preempted).
+        var spinner = new SpinWait();
         while (!TryLock())
-        {
-            // We're using `SpinWait` to implement a backoff strategy, which can provide better performance
-            // than a simple busy loop when contention for the lock is high.
-            Thread.SpinWait(100);
-        }
+            spinner.SpinOnce();
     }
 
     /// <summary>
