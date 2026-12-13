@@ -89,6 +89,7 @@ Size: `16/20 bytes`
 
 Locators are allocated using `Memory Mapped Files`, with predefined name.  
 This name is: `/Reloaded.Memory.Buffers.MemoryBuffer, PID {processId}`.  
+On Windows it is `/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID {processId}`: older Rust releases used the original name with a different [item](#item) layout, so the name was changed to keep them from opening locators in the current layout. (On Linux & OSX, the per-user directory below keeps older releases apart.)  
 
 !!! note "The name starts with a backslash because this is required by some OSes based off of POSIX."
 

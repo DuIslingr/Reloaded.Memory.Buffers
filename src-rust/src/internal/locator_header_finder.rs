@@ -79,6 +79,12 @@ impl LocatorHeaderFinder {
     #[cfg(not(feature = "all_private"))]
     fn open_or_create_memory_mapped_file() -> Result<Box<dyn MemoryMappedFile>, &'static str> {
         // no_std
+        // Older Rust releases opened the original Windows name and laid out locator items
+        // differently, so Windows uses a new name to keep them away from this layout. (The per-user
+        // directory does the same on Linux and macOS.)
+        #[cfg(target_os = "windows")]
+        let mut name = String::from("/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID ");
+        #[cfg(not(target_os = "windows"))]
         let mut name = String::from("/Reloaded.Memory.Buffers.MemoryBuffer, PID ");
         let sys_info = get_sys_info();
         let mut buffer = itoa::Buffer::new();

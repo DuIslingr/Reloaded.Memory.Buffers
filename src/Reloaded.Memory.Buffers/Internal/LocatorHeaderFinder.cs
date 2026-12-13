@@ -105,7 +105,11 @@ internal static unsafe partial class LocatorHeaderFinder
 
     internal static IMemoryMappedFile OpenOrCreateMemoryMappedFile()
     {
-        var name = $"/Reloaded.Memory.Buffers.MemoryBuffer, PID {Polyfills.GetProcessId().ToString()}";
+        // Older Rust releases opened the original Windows name and laid out locator items differently, so
+        // Windows uses a new name to keep them away from this layout. (The per-user directory does the same
+        // on Linux and macOS.)
+        var prefix = Polyfills.IsWindows() ? "/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID " : "/Reloaded.Memory.Buffers.MemoryBuffer, PID ";
+        var name = prefix + Polyfills.GetProcessId().ToString();
 
 #pragma warning disable CA1416
         if (Polyfills.IsWindows())
