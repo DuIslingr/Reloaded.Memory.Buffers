@@ -24,7 +24,7 @@ Size: `16/24 bytes` (Version 0).
 - `u5` Reserved  
 - `u8` [NumItems](#item)
 - `u8` Reserved
-- `u8` Reserved
+- `u8` Reserved (C# 3.0.x and older stored NumItems here; current C# mirrors the count into this byte and reads the larger of the two, so older copies in the same process stay consistent)
 
 !!! note "Locks are `u32` because older .NET versions don't support `u8` atomic operations (emitting `cmpxchg` for 1 byte)."
 
@@ -169,7 +169,7 @@ Code below shows basic use of `Memory Mapped Files`:
     #include <sys/mman.h>
     #include <fcntl.h>
 
-    // BaseDir = `/tmp/.reloaded/memory.buffers`
+    // BaseDir = `/tmp/.reloaded-<uid>/memory.buffers` (parent directory created with mode 0700)
     previouslyExisted = true;
     int pid = getpid(); // Get current process ID
     std::string name = "/Reloaded.Memory.Buffers.MemoryBuffer, PID " + std::to_string(pid);
@@ -196,7 +196,7 @@ Code below shows basic use of `Memory Mapped Files`:
 
 !!! tip "Register the remainder of that (usually 64K) buffer after header as first [Items](#item) in the locator."
 
-!!! tip "On Linux & OSX we bind to real files; we use directory `/tmp/.reloaded/memory.buffers` for this, because on OSX there is no way to query open files to prevent memory leaks after crashes; and on Linux; some kernels don't allow executable shared memory objects."
+!!! tip "On Linux & OSX we bind to real files; we use directory `/tmp/.reloaded-<uid>/memory.buffers` for this (`<uid>` is the numeric user id; the `.reloaded-<uid>` directory must be mode 0700 and owned by that user, so other users cannot plant locators), because on OSX there is no way to query open files to prevent memory leaks after crashes; and on Linux; some kernels don't allow executable shared memory objects."
 
 For the users implementing from other languages, here are the raw OS APIs for reference:  
 
@@ -204,6 +204,10 @@ For the users implementing from other languages, here are the raw OS APIs for re
 |---------------------|----------------------------------------------------------------------------|
 | Windows             | `CreateFileMapping`, `OpenFileMapping`, `MapViewOfFile`, `UnmapViewOfFile` |
 | Linux & OSX (Posix) | `open`, `close`, `mmap`, `munmap`                                          |
+
+!!! note "Exactly one library instance must create the locator: on Windows, call `CreateFileMapping` and treat `GetLastError() == ERROR_ALREADY_EXISTS` as 'previously existed'; on Linux & OSX, create the file with `O_CREAT | O_EXCL` and open it normally if that fails with `EEXIST`. A file last modified before the current process started was left by an earlier process with the same PID: delete it and create it again."
+
+!!! note "The creator writes [This Header Address](#this-header-address) last, after the rest of the header and items. An instance that opens an existing locator waits until that field is non-zero before reading it."
 
 Notice the presence of `previouslyExisted` bool.  
 This is used to determine if the locator structure needs to be kept alive.
@@ -292,7 +296,7 @@ The code for this might look something like the following:
 
 !!! warning "Given expected use is in hooking frameworks where crashes are expected to be common on dev machines."
 
-In these scenarios, we cannot waste memory. For both OSX and Linux, we look through `/tmp/.reloaded/memory.buffers` for any unused mapping, and delete/unlink them.
+In these scenarios, we cannot waste memory. For both OSX and Linux, we look through `/tmp/.reloaded-<uid>/memory.buffers` for any unused mapping, and delete/unlink them.
 
 In the reference library, the following code is ran upon successful opening of existing memory mapped file (i.e. only ever once per library instance).  
 
@@ -331,7 +335,7 @@ In the reference library, the following code is ran upon successful opening of e
     
             // Check if the process is still running
             if (!IsProcessRunning(pid))
-                deleteFile(fileName);
+                deleteFile(file); // full path, not the bare file name
         }
     }
     
@@ -371,7 +375,7 @@ In the reference library, the following code is ran upon successful opening of e
     bool IsProcessRunning(pid_t pid);
     
     void Cleanup() {
-        CleanupPosix("/tmp/.reloaded/memory.buffers");
+        CleanupPosix("/tmp/.reloaded-" + std::to_string(getuid()) + "/memory.buffers");
     }
     
     void CleanupPosix(const std::string& mmfDirectory) {
