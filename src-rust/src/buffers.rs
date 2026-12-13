@@ -75,7 +75,14 @@ impl Buffers {
 
         // Adjust the size to include potential extra space for alignment.
         let mut new_settings = *settings;
-        new_settings.size += max_misalignment;
+        new_settings.size =
+            settings
+                .size
+                .checked_add(max_misalignment)
+                .ok_or(BufferSearchError {
+                    settings: *settings,
+                    text: "Size plus alignment does not fit in 32 bits",
+                })?;
 
         let result = Self::get_buffer(&new_settings)?;
         unsafe {
@@ -412,6 +419,25 @@ mod tests {
                 unreachable!();
             }
         }
+    }
+
+    #[test]
+    fn get_buffer_aligned_should_reject_size_overflow() {
+        let settings = BufferSearchSettings {
+            min_address: 0,
+            max_address: get_sys_info().max_address,
+            size: u32::MAX - 10,
+        };
+
+        assert!(Buffers::get_buffer_aligned(&settings, 64).is_err());
+    }
+
+    #[test]
+    fn allocate_private_memory_should_reject_sizes_too_large_to_round() {
+        let mut settings = BufferAllocatorSettings::new();
+        settings.size = u32::MAX;
+
+        assert!(Buffers::allocate_private_memory(&mut settings).is_err());
     }
 
     // This works on MacOS, I just don't know what to use as a consistent address for this test.

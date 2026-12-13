@@ -10,7 +10,7 @@ use crate::utilities::mathematics::{
 pub fn allocate(
     settings: &mut BufferAllocatorSettings,
 ) -> Result<LocatorItem, BufferAllocationError> {
-    settings.sanitize();
+    settings.sanitize()?;
 
     #[cfg(target_os = "windows")]
     return crate::internal::buffer_allocator_windows::allocate_windows(settings);
