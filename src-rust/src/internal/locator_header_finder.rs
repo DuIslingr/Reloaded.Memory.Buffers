@@ -234,6 +234,12 @@ unsafe fn wait_for_initialised_header(
         }
     }
 
+    // The creator may have finished during the last sleep.
+    let address = (*mapped).this_address.load(Ordering::Acquire);
+    if !address.is_null() {
+        return Ok(address);
+    }
+
     Err("Timed out waiting for another instance of Reloaded.Memory.Buffers to initialise the shared buffer locator.")
 }
 
