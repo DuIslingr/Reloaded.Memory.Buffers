@@ -23,12 +23,17 @@ internal static partial class BufferAllocator
         for (int x = 0; x < settings.RetryCount; x++)
         {
             // Until we get all of the pages.
+            bool allocationFailed = false;
             // ReSharper disable once RedundantCast
             foreach (var page in GetFreePages(currentAddress, (nuint)maxAddress, selfTask))
             {
-                if (TryAllocateBuffer(page.addr, page.size, settings, selfTask, out var item))
+                if (TryAllocateBuffer(page.addr, page.size, settings, selfTask, ref allocationFailed, out var item))
                     return item;
             }
+
+            // Walking the regions again only helps if an allocation failed.
+            if (!allocationFailed)
+                break;
         }
 
         throw new MemoryBufferAllocationException(settings.MinAddress, settings.MaxAddress, (int)settings.Size);
@@ -71,7 +76,7 @@ internal static partial class BufferAllocator
     }
 
     private static unsafe bool TryAllocateBuffer(nuint pageAddress, nuint pageSize,
-        BufferAllocatorSettings settings, nuint selfTask, out LocatorItem result)
+        BufferAllocatorSettings settings, nuint selfTask, ref bool allocationFailed, out LocatorItem result)
     {
         result = default;
         Span<nuint> results = stackalloc nuint[4];
@@ -80,7 +85,10 @@ internal static partial class BufferAllocator
             int kr = mach_vm_allocate(selfTask, (nuint)(&addr), settings.Size, 0);
 
             if (kr != 0)
+            {
+                allocationFailed = true;
                 continue;
+            }
 
             result = new LocatorItem(addr, settings.Size);
             return true;

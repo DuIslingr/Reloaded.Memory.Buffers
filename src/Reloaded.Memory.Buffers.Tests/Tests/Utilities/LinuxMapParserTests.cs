@@ -131,6 +131,34 @@ public unsafe class LinuxMapParserTests
     }
 
     [Fact]
+    public void ParseMemoryMap_Text_ReturnsCorrectEntries()
+    {
+        if (sizeof(nuint) < 8) return;
+
+        var text = "7f9c89991000-7f9c89993000 r--p 00000000 08:01 3932177                    /path/to/file\n" +
+                   "7f9c89994000-7f9c89995000 r--p 00000000 08:01 3932178                    /path/with spaces, PID 1\n";
+        using var result = LinuxMapParser.ParseMemoryMap(text.AsSpan());
+
+        result.Length.Should().Be(2);
+        result.Span[0].StartAddress.Should().Be((nuint)0x7f9c89991000);
+        result.Span[0].EndAddress.Should().Be((nuint)0x7f9c89993000);
+        result.Span[1].StartAddress.Should().Be((nuint)0x7f9c89994000);
+        result.Span[1].EndAddress.Should().Be((nuint)0x7f9c89995000);
+    }
+
+    [Fact]
+    public void ParseMemoryMap_CurrentProcess_ReturnsSortedEntries()
+    {
+        if (!Polyfills.IsLinux()) return;
+
+        var pid = Polyfills.GetProcessId();
+        using var fromFile = LinuxMapParser.ParseMemoryMap(pid);
+        fromFile.Length.Should().BeGreaterThan(0);
+        for (int x = 1; x < fromFile.Length; x++)
+            fromFile.Span[x].StartAddress.Should().BeGreaterOrEqualTo(fromFile.Span[x - 1].EndAddress);
+    }
+
+    [Fact]
     public void ParseMemoryMapEntry_ValidLine_ReturnsCorrectEntry_32Bit()
     {
         var line = "7f899100-7f899300 r--p 00000000 08:01 3932177                    /path/to/file";
