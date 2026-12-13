@@ -1,153 +1,329 @@
 extern crate alloc;
 
 use alloc::ffi::CString;
+use core::ffi::CStr;
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
 
 #[cfg(not(feature = "std"))]
 use alloc::string::String;
 
-#[cfg(not(feature = "no_format"))]
 use errno::errno;
-
-use libc::c_char;
-use libc::mkdir;
-use libc::stat;
-use libc::S_IFDIR;
 use libc::{
-    c_int, c_void, close, ftruncate, mmap, munmap, open, MAP_SHARED, O_CREAT, O_RDWR, PROT_READ,
-    PROT_WRITE, S_IRWXU,
+    c_int, c_uint, c_void, chmod, close, fstat, ftruncate, getuid, lstat, mkdir, mmap, munmap,
+    off_t, open, stat, unlink, EEXIST, ENOENT, MAP_SHARED, O_CLOEXEC, O_CREAT, O_EXCL, O_RDWR,
+    PROT_READ, PROT_WRITE, S_IFDIR, S_IFMT, S_IRWXU,
 };
-
-#[cfg(target_os = "macos")]
-use libc::c_uint;
 
 use crate::internal::memory_mapped_file::MemoryMappedFile;
 
-#[cfg(not(target_os = "android"))]
-pub const BASE_DIR: &str = "/tmp/.reloaded/memory.buffers";
+/// How many times to retry when the locator file disappears between the exclusive create and the
+/// open, or turns out to be stale.
+const MAX_OPEN_ATTEMPTS: usize = 4;
 
+/// A file last modified more than this many seconds before this process started cannot have been
+/// created by it. The margin absorbs the coarse resolution of the process start time.
+const STALE_FILE_MARGIN_SECS: i64 = 1;
+
+/// Directory holding the per-process locator files: `/tmp/.reloaded-<uid>/memory.buffers`.
+///
+/// The `.reloaded-<uid>` directory is private to the current user (mode 0700), so other users
+/// cannot plant or replace a locator that this process would then trust. The C# library uses the
+/// same directory, so both implementations find each other's locators.
+#[cfg(not(target_os = "android"))]
+pub fn base_dir() -> String {
+    let mut buffer = itoa::Buffer::new();
+    let mut dir = String::from("/tmp/.reloaded-");
+    dir.push_str(buffer.format(unsafe { getuid() }));
+    dir.push_str("/memory.buffers");
+    dir
+}
+
+/// Directory holding the per-process locator files.
 #[cfg(target_os = "android")] // needs storage permission, no idea if it will even allow it though
-pub const BASE_DIR: &str = "/sdcard/.reloaded/memory.buffers";
+pub fn base_dir() -> String {
+    String::from("/sdcard/.reloaded/memory.buffers")
+}
 
 pub struct UnixMemoryMappedFile {
     pub file_descriptor: i32,
     pub already_existed: bool,
     pub data: *mut u8,
     pub length: usize,
-    pub file_path: String,
+    pub file_path: CString,
 }
 
 impl UnixMemoryMappedFile {
-    pub fn new(name: &str, length: usize) -> UnixMemoryMappedFile {
-        let mut new_name = String::with_capacity(BASE_DIR.len() + name.len());
-        new_name.push_str(BASE_DIR);
-        new_name.push_str(name);
+    /// Opens the locator file `name` (which starts with `/`) in [`base_dir`], creating it if needed,
+    /// and maps `length` bytes of it.
+    ///
+    /// Creation is exclusive (`O_EXCL`), so exactly one library instance becomes the creator
+    /// (`already_existed` is false). A file left behind by an earlier process that had the same PID
+    /// is removed and created again.
+    pub fn new(name: &str, length: usize) -> Result<UnixMemoryMappedFile, &'static str> {
+        let mut path = base_dir();
+        unsafe { ensure_private_directory(&path)? };
+        path.push_str(name);
 
-        let file_name = CString::new(new_name.as_str()).expect("CString::new failed");
+        let file_path = CString::new(path).map_err(|_| "Invalid locator file name.")?;
+        let (file_descriptor, already_existed) = unsafe { open_or_create(&file_path)? };
 
-        let mut file_descriptor = unsafe { open(file_name.as_ptr(), O_RDWR) };
-        let already_existed = file_descriptor != -1;
-
-        // If it doesn't exist, create a new shared memory.
-        if !already_existed {
-            unsafe {
-                Self::create_dir_all(BASE_DIR);
-            }
-
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-            Self::open_unix(file_name, &mut file_descriptor);
-
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            Self::open_macos(file_name, &mut file_descriptor);
-
-            if file_descriptor == -1 {
-                #[cfg(feature = "no_format")]
-                panic!("Failed to open shared memory file.");
-
-                #[cfg(not(feature = "no_format"))]
-                {
-                    panic!("Failed to open shared memory file, errno: {}", errno().0)
-                }
-            }
-            unsafe { ftruncate(file_descriptor, length as _) };
-        }
-
-        let data = unsafe {
-            mmap(
-                null_mut::<c_void>(),
-                length,
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED,
+        match unsafe { map_file(file_descriptor, length) } {
+            Ok(data) => Ok(UnixMemoryMappedFile {
                 file_descriptor,
-                0,
-            )
-        };
-
-        if data == libc::MAP_FAILED {
-            #[cfg(feature = "no_format")]
-            panic!("Failed to mmap shared memory file.");
-
-            #[cfg(not(feature = "no_format"))]
-            {
-                let err_no = errno().0;
-                panic!("Failed to mmap shared memory file, error no: {}", err_no);
-            }
-        }
-
-        UnixMemoryMappedFile {
-            file_descriptor,
-            already_existed,
-            data: data as *mut u8,
-            length,
-            file_path: new_name,
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    fn open_macos(file_name: CString, x: &mut c_int) {
-        unsafe { *x = open(file_name.as_ptr(), O_RDWR | O_CREAT, S_IRWXU as c_uint) }
-    }
-
-    #[cfg(unix)]
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    fn open_unix(file_name: CString, x: &mut c_int) {
-        unsafe { *x = open(file_name.as_ptr(), O_RDWR | O_CREAT, S_IRWXU) }
-    }
-
-    unsafe fn create_dir_all(path: &str) {
-        let mut current_path = String::with_capacity(path.len());
-        current_path.push('/');
-        for component in path.split('/') {
-            if !component.is_empty() {
-                current_path.push_str(component);
-
-                // Convert current_path to C string
-                let c_path = CString::new(current_path.as_str()).unwrap();
-
-                // Properly handle MaybeUninit
-                let mut stat_buf = MaybeUninit::uninit();
-                let stat_result = stat(c_path.as_ptr(), stat_buf.as_mut_ptr());
-
-                if stat_result != 0 {
-                    // stat failed, directory does not exist, try to create it
-                    if mkdir(c_path.as_ptr(), S_IRWXU) != 0 {
-                        // Handle error or break as needed
-                        break;
-                    }
-                } else {
-                    // stat succeeded, ensure that the path is a directory
-                    let stat_buf = stat_buf.assume_init();
-                    if stat_buf.st_mode & S_IFDIR == 0 {
-                        // Path exists but is not a directory
-                        break;
+                already_existed,
+                data,
+                length,
+                file_path,
+            }),
+            Err(error) => {
+                // Release what was opened, and remove the file if we created it, so it is not left
+                // uninitialised for later lookups.
+                unsafe {
+                    close(file_descriptor);
+                    if !already_existed {
+                        unlink(file_path.as_ptr());
                     }
                 }
 
-                current_path.push('/');
+                Err(error)
             }
         }
     }
+}
+
+/// Opens `path`, creating it exclusively if it does not exist.
+///
+/// Returns the descriptor and whether the file already existed.
+unsafe fn open_or_create(path: &CStr) -> Result<(c_int, bool), &'static str> {
+    for _ in 0..MAX_OPEN_ATTEMPTS {
+        let fd = open(
+            path.as_ptr(),
+            O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+            S_IRWXU as c_uint,
+        );
+        if fd != -1 {
+            return Ok((fd, false));
+        }
+
+        if errno().0 != EEXIST {
+            return Err("Failed to create the shared memory file.");
+        }
+
+        let fd = open(path.as_ptr(), O_RDWR | O_CLOEXEC);
+        if fd == -1 {
+            if errno().0 == ENOENT {
+                // Removed between the two calls; try creating it again.
+                continue;
+            }
+
+            return Err("Failed to open the shared memory file.");
+        }
+
+        if !is_from_earlier_process(fd) {
+            return Ok((fd, true));
+        }
+
+        // Left behind by a dead process with our PID: its header points into that process.
+        close(fd);
+        unlink(path.as_ptr());
+    }
+
+    Err("Failed to open or create the shared memory file.")
+}
+
+/// Maps `length` bytes of the file, first growing it to that length if needed.
+unsafe fn map_file(fd: c_int, length: usize) -> Result<*mut u8, &'static str> {
+    // A creator that has not resized the file yet leaves it shorter than the mapping, and touching
+    // a mapped page past the end of the file raises SIGBUS. Resizing to the same length is harmless
+    // for both sides.
+    let mut file_info = MaybeUninit::<stat>::uninit();
+    if fstat(fd, file_info.as_mut_ptr()) != 0 {
+        return Err("Failed to query the shared memory file.");
+    }
+
+    if (file_info.assume_init().st_size as u64) < length as u64
+        && ftruncate(fd, length as off_t) != 0
+    {
+        return Err("Failed to resize the shared memory file.");
+    }
+
+    let data = mmap(
+        null_mut::<c_void>(),
+        length,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED,
+        fd,
+        0,
+    );
+
+    if data == libc::MAP_FAILED {
+        return Err("Failed to mmap shared memory file.");
+    }
+
+    Ok(data as *mut u8)
+}
+
+/// Returns true if the file behind `fd` was last written before this process started.
+// time_t is 32 bits on some targets, so the cast to i64 is not always a no-op.
+#[allow(clippy::unnecessary_cast)]
+unsafe fn is_from_earlier_process(fd: c_int) -> bool {
+    let Some(process_start) = process_start_time() else {
+        // Can't tell; trust the file.
+        return false;
+    };
+
+    let mut file_info = MaybeUninit::<stat>::uninit();
+    if fstat(fd, file_info.as_mut_ptr()) != 0 {
+        return false;
+    }
+
+    (file_info.assume_init().st_mtime as i64) < process_start - STALE_FILE_MARGIN_SECS
+}
+
+/// Returns the start time of this process, in seconds since the Unix epoch.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn process_start_time() -> Option<i64> {
+    // Field 22 of /proc/self/stat is the start time in clock ticks since boot; /proc/stat has the
+    // boot time. The command name (field 2) may contain spaces, so count fields after its ')'.
+    let stat = read_small_file(c"/proc/self/stat")?;
+    let after_name = &stat[stat.iter().rposition(|&x| x == b')')? + 1..];
+    let start_ticks: u64 = parse_ascii(
+        after_name
+            .split(|x| x.is_ascii_whitespace())
+            .filter(|x| !x.is_empty())
+            .nth(19)?,
+    )?;
+
+    let system_stat = read_small_file(c"/proc/stat")?;
+    let boot_time: u64 = system_stat
+        .split(|&x| x == b'\n')
+        .find_map(|line| line.strip_prefix(b"btime "))
+        .and_then(|value| parse_ascii(value.trim_ascii()))?;
+
+    let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks_per_second <= 0 {
+        return None;
+    }
+
+    Some((boot_time + start_ticks / ticks_per_second as u64) as i64)
+}
+
+/// Returns the start time of this process, in seconds since the Unix epoch.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn process_start_time() -> Option<i64> {
+    use core::mem::size_of;
+    use libc::{getpid, proc_bsdinfo, proc_pidinfo, PROC_PIDTBSDINFO};
+
+    unsafe {
+        let mut info = MaybeUninit::<proc_bsdinfo>::zeroed();
+        let size = size_of::<proc_bsdinfo>() as c_int;
+        let read = proc_pidinfo(
+            getpid(),
+            PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr() as *mut c_void,
+            size,
+        );
+
+        if read != size {
+            return None;
+        }
+
+        Some(info.assume_init().pbi_start_tvsec as i64)
+    }
+}
+
+/// Returns the start time of this process, in seconds since the Unix epoch.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
+fn process_start_time() -> Option<i64> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_small_file(path: &CStr) -> Option<alloc::vec::Vec<u8>> {
+    let mut content = alloc::vec::Vec::<u8>::with_capacity(4096);
+    unsafe {
+        let fd = open(path.as_ptr(), libc::O_RDONLY | O_CLOEXEC);
+        if fd == -1 {
+            return None;
+        }
+
+        loop {
+            content.reserve(4096);
+            let spare = content.capacity() - content.len();
+            let read = libc::read(
+                fd,
+                content.as_mut_ptr().add(content.len()) as *mut c_void,
+                spare,
+            );
+
+            if read < 0 {
+                close(fd);
+                return None;
+            }
+
+            if read == 0 {
+                break;
+            }
+
+            content.set_len(content.len() + read as usize);
+        }
+
+        close(fd);
+    }
+
+    Some(content)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn parse_ascii(text: &[u8]) -> Option<u64> {
+    core::str::from_utf8(text).ok()?.parse().ok()
+}
+
+/// Creates the per-user directory (mode 0700) if needed and makes sure it belongs to the current
+/// user before anything inside it is trusted, then creates `base_dir` inside it.
+unsafe fn ensure_private_directory(base_dir: &str) -> Result<(), &'static str> {
+    let user_dir = match base_dir.rfind('/') {
+        Some(index) => &base_dir[..index],
+        None => return Err("Invalid locator directory."),
+    };
+
+    let c_user_dir = CString::new(user_dir).map_err(|_| "Invalid locator directory.")?;
+    if mkdir(c_user_dir.as_ptr(), S_IRWXU) != 0 {
+        if errno().0 != EEXIST {
+            return Err("Failed to create the locator directory.");
+        }
+
+        // lstat does not follow symlinks, so a symlink planted in its place is rejected too.
+        let mut dir_info = MaybeUninit::<stat>::uninit();
+        if lstat(c_user_dir.as_ptr(), dir_info.as_mut_ptr()) != 0 {
+            return Err("Failed to query the locator directory.");
+        }
+
+        let dir_info = dir_info.assume_init();
+        if dir_info.st_mode & S_IFMT != S_IFDIR || dir_info.st_uid != getuid() {
+            return Err("The locator directory is not a directory owned by the current user.");
+        }
+
+        // Fix up the mode in case it was created with a looser one.
+        if chmod(c_user_dir.as_ptr(), S_IRWXU) != 0 {
+            return Err("Failed to restrict permissions of the locator directory.");
+        }
+    }
+
+    // Only we can create entries in the private directory, so this one needs no further checks.
+    let c_base_dir = CString::new(base_dir).map_err(|_| "Invalid locator directory.")?;
+    if mkdir(c_base_dir.as_ptr(), S_IRWXU) != 0 && errno().0 != EEXIST {
+        return Err("Failed to create the locator directory.");
+    }
+
+    Ok(())
 }
 
 // Implement Dispose
@@ -157,7 +333,7 @@ impl Drop for UnixMemoryMappedFile {
         unsafe { close(self.file_descriptor) };
         if !self.already_existed {
             unsafe {
-                libc::unlink(self.file_path.as_ptr() as *const c_char);
+                unlink(self.file_path.as_ptr());
             }
         }
     }
@@ -176,13 +352,24 @@ impl MemoryMappedFile for UnixMemoryMappedFile {
 }
 
 #[cfg(test)]
+#[cfg(not(target_os = "android"))]
 mod tests {
+    use super::*;
+    use crate::utilities::cached::get_sys_info;
+    use std::fs::{self, File, FileTimes};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Barrier};
+    use std::time::{Duration, SystemTime};
 
-    #[cfg(not(target_os = "android"))]
-    use {super::*, crate::utilities::cached::get_sys_info};
+    fn test_file_name(test: &str) -> String {
+        format!("/{} PID {}", test, get_sys_info().this_process_id)
+    }
+
+    fn test_file_path(name: &str) -> String {
+        format!("{}{}", base_dir(), name)
+    }
 
     #[test]
-    #[cfg(not(target_os = "android"))]
     fn test_memory_mapped_file_creation() {
         // Let's create a memory mapped file with a specific size.
         let file_name = format!(
@@ -190,18 +377,17 @@ mod tests {
             get_sys_info().this_process_id
         );
         let file_length = get_sys_info().allocation_granularity as usize;
-        let mmf = UnixMemoryMappedFile::new(&file_name, file_length);
+        let mmf = UnixMemoryMappedFile::new(&file_name, file_length).unwrap();
 
         assert!(!mmf.already_existed);
         assert_eq!(mmf.length, file_length);
 
         // Assert the file can be opened again (i.e., it exists)
-        let mmf_existing = UnixMemoryMappedFile::new(&file_name, file_length);
+        let mmf_existing = UnixMemoryMappedFile::new(&file_name, file_length).unwrap();
         assert!(mmf_existing.already_existed);
     }
 
     #[test]
-    #[cfg(not(target_os = "android"))]
     fn test_memory_mapped_file_data() {
         let file_name = format!(
             "/test_memory_mapped_file_data PID {}",
@@ -210,7 +396,7 @@ mod tests {
 
         let file_length = get_sys_info().allocation_granularity as usize;
         println!("file_length: {:?}", file_length);
-        let mmf = UnixMemoryMappedFile::new(&file_name, file_length);
+        let mmf = UnixMemoryMappedFile::new(&file_name, file_length).unwrap();
 
         // Let's test we can read and write to the data.
         unsafe {
@@ -224,5 +410,104 @@ mod tests {
             // Read it back
             assert_eq!(*data_ptr, 123);
         }
+    }
+
+    #[test]
+    fn base_dir_is_per_user() {
+        let expected = format!("/tmp/.reloaded-{}/memory.buffers", unsafe { getuid() });
+        assert_eq!(base_dir(), expected);
+    }
+
+    #[test]
+    fn user_directory_is_private() {
+        let name = test_file_name("user_directory_is_private");
+        let user_dir = base_dir().rsplit_once('/').unwrap().0.to_string();
+
+        // Loosen the mode as if an older version had created the directory.
+        let _ = UnixMemoryMappedFile::new(&name, 4096).unwrap();
+        fs::set_permissions(&user_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _mmf = UnixMemoryMappedFile::new(&name, 4096).unwrap();
+        let mode = fs::metadata(&user_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn only_one_concurrent_opener_creates_the_file() {
+        const THREADS: usize = 8;
+        let name = test_file_name("only_one_concurrent_opener_creates_the_file");
+        let start = Arc::new(Barrier::new(THREADS));
+        let opened = Arc::new(Barrier::new(THREADS));
+
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let name = name.clone();
+                let start = start.clone();
+                let opened = opened.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mmf = UnixMemoryMappedFile::new(&name, 4096).unwrap();
+
+                    // Keep every mapping alive until all are open, so the creator does not remove
+                    // the file early.
+                    opened.wait();
+                    !mmf.already_existed
+                })
+            })
+            .collect();
+
+        let creators = threads
+            .into_iter()
+            .map(|x| x.join().unwrap())
+            .filter(|&created| created)
+            .count();
+        assert_eq!(creators, 1);
+    }
+
+    #[test]
+    fn stale_file_from_an_earlier_process_is_replaced() {
+        let name = test_file_name("stale_file_from_an_earlier_process_is_replaced");
+        let path = test_file_path(&name);
+        UnixMemoryMappedFile::new(&name, 4096).unwrap(); // creates the directory
+
+        // A file left behind by an earlier process with our PID, holding a header address.
+        fs::write(&path, 0x1234usize.to_ne_bytes()).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+        file.set_times(FileTimes::new().set_modified(old)).unwrap();
+        drop(file);
+
+        let mmf = UnixMemoryMappedFile::new(&name, 4096).unwrap();
+        assert!(!mmf.already_existed);
+        assert_eq!(unsafe { *(mmf.data as *const usize) }, 0);
+    }
+
+    #[test]
+    fn short_existing_file_is_grown_before_mapping() {
+        let name = test_file_name("short_existing_file_is_grown_before_mapping");
+        let path = test_file_path(&name);
+        UnixMemoryMappedFile::new(&name, 4096).unwrap(); // creates the directory
+
+        // A creator that has created the file but not resized it yet.
+        File::create(&path).unwrap();
+
+        let length = 4096 * 2;
+        let mmf = UnixMemoryMappedFile::new(&name, length).unwrap();
+        assert!(mmf.already_existed);
+
+        // Reading past the end of the file would raise SIGBUS.
+        unsafe { assert_eq!(*mmf.data.add(length - 1), 0) };
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn dropping_the_creator_removes_the_file() {
+        let name = test_file_name("dropping_the_creator_removes_the_file");
+        let path = test_file_path(&name);
+
+        let mmf = UnixMemoryMappedFile::new(&name, 4096).unwrap();
+        assert!(fs::metadata(&path).is_ok());
+        drop(mmf);
+        assert!(fs::metadata(&path).is_err());
     }
 }

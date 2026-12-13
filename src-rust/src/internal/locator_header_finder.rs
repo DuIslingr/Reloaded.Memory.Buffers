@@ -1,5 +1,6 @@
 extern crate alloc;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::structs::internal::LocatorHeader;
 use crate::utilities::cached::get_sys_info;
@@ -14,7 +15,7 @@ use {
 #[cfg(unix)]
 #[cfg(not(feature = "all_private"))]
 use {
-    super::memory_mapped_file_unix::BASE_DIR,
+    super::memory_mapped_file_unix::base_dir,
     crate::internal::memory_mapped_file_unix::UnixMemoryMappedFile, errno::errno, libc::kill,
 };
 
@@ -24,29 +25,44 @@ use crate::internal::memory_mapped_file_windows::WindowsMemoryMappedFile;
 
 pub struct LocatorHeaderFinder {}
 
-static mut LOCATOR_HEADER_ADDRESS: *mut LocatorHeader = null_mut();
+/// Address of the first locator. Read without the lock on the fast path, so it is only stored
+/// (with release ordering) once the header is ready.
+static LOCATOR_HEADER_ADDRESS: AtomicPtr<LocatorHeader> = AtomicPtr::new(null_mut());
 
+/// Only accessed while holding [`GLOBAL_LOCK`].
 #[cfg(not(feature = "all_private"))]
 static mut MMF: Option<Box<dyn MemoryMappedFile>> = None;
 
 static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
+
+/// How long to wait for another library instance to finish initialising a locator it created,
+/// in sleeps of about a millisecond (after a few plain yields).
+#[cfg(not(feature = "all_private"))]
+const INITIALISATION_WAIT_ATTEMPTS: u32 = 5000;
 
 /// The reason the variable was last found.
 #[cfg(test)]
 pub(crate) static mut LAST_FIND_REASON: FindReason = FindReason::Cached;
 
 impl LocatorHeaderFinder {
-    pub unsafe fn find() -> *mut LocatorHeader {
+    pub unsafe fn find() -> Result<*mut LocatorHeader, &'static str> {
         #[cfg(test)]
         LocatorHeaderFinder::set_last_find_reason(FindReason::Cached);
 
         // If in cache, return the cached address.
-        if !LOCATOR_HEADER_ADDRESS.is_null() {
-            return LOCATOR_HEADER_ADDRESS;
+        let cached = LOCATOR_HEADER_ADDRESS.load(Ordering::Acquire);
+        if !cached.is_null() {
+            return Ok(cached);
         }
 
         // Lock initial acquisiton. This is so we don't create two buffers at once.
         let _unused = GLOBAL_LOCK.lock();
+
+        // Another thread may have finished while we waited for the lock.
+        let cached = LOCATOR_HEADER_ADDRESS.load(Ordering::Acquire);
+        if !cached.is_null() {
+            return Ok(cached);
+        }
 
         #[cfg(any(target_os = "android", feature = "all_private"))]
         return init_locatorheader_memorymappedfiles_unsupported();
@@ -57,7 +73,7 @@ impl LocatorHeaderFinder {
 
     #[cfg_attr(feature = "size_opt", optimize(size))]
     #[cfg(not(feature = "all_private"))]
-    fn open_or_create_memory_mapped_file() -> Box<dyn MemoryMappedFile> {
+    fn open_or_create_memory_mapped_file() -> Result<Box<dyn MemoryMappedFile>, &'static str> {
         // no_std
         let mut name = String::from("/Reloaded.Memory.Buffers.MemoryBuffer, PID ");
         let sys_info = get_sys_info();
@@ -65,21 +81,21 @@ impl LocatorHeaderFinder {
         name.push_str(buffer.format(sys_info.this_process_id));
 
         #[cfg(target_os = "windows")]
-        return Box::new(WindowsMemoryMappedFile::new(
+        return Ok(Box::new(WindowsMemoryMappedFile::new(
             &name,
             sys_info.allocation_granularity as usize,
-        ));
+        )?));
 
         #[cfg(unix)]
-        return Box::new(UnixMemoryMappedFile::new(
+        return Ok(Box::new(UnixMemoryMappedFile::new(
             &name,
             sys_info.allocation_granularity as usize,
-        ));
+        )?));
     }
 
     #[cfg(test)]
     pub(crate) unsafe fn reset() {
-        LOCATOR_HEADER_ADDRESS = null_mut();
+        LOCATOR_HEADER_ADDRESS.store(null_mut(), Ordering::Release);
 
         #[cfg(not(feature = "all_private"))]
         {
@@ -95,13 +111,22 @@ impl LocatorHeaderFinder {
     #[cfg(unix)]
     #[cfg(not(feature = "all_private"))]
     fn cleanup() {
+        Self::cleanup_directory(&base_dir());
+    }
+
+    /// Removes locator files in `directory` whose process is no longer running.
+    #[cfg(unix)]
+    #[cfg(not(feature = "all_private"))]
+    fn cleanup_directory(directory: &str) {
         use alloc::ffi::CString;
         use core::ffi::CStr;
         use libc::{opendir, readdir};
 
         const MEMORY_MAPPED_FILE_PREFIX: &str = "Reloaded.Memory.Buffers.MemoryBuffer, PID ";
 
-        let c_mmf_directory = CString::new(BASE_DIR).expect("CString::new failed");
+        let Ok(c_mmf_directory) = CString::new(directory) else {
+            return;
+        };
         let dir = unsafe { opendir(c_mmf_directory.as_ptr()) };
 
         if dir.is_null() {
@@ -121,18 +146,20 @@ impl LocatorHeaderFinder {
                 Err(_) => continue,
             };
 
-            if !file_name.starts_with(MEMORY_MAPPED_FILE_PREFIX) {
-                continue;
-            }
-
             // Extract PID from the file name
             if let Some(pid_str) = file_name.strip_prefix(MEMORY_MAPPED_FILE_PREFIX) {
                 if let Ok(pid) = pid_str.parse::<i32>() {
-                    // Here you would check if the process is running and delete the file if needed
-                    // As an example, we're calling the delete_file closure with the file name
                     if !Self::is_process_running(pid) {
-                        unsafe {
-                            libc::unlink(file_name_cstr.as_ptr());
+                        // The name is relative to the directory being scanned, not to the
+                        // current directory.
+                        let mut path = String::with_capacity(directory.len() + 1 + file_name.len());
+                        path.push_str(directory);
+                        path.push('/');
+                        path.push_str(file_name);
+                        if let Ok(c_path) = CString::new(path) {
+                            unsafe {
+                                libc::unlink(c_path.as_ptr());
+                            }
                         }
                     }
                 }
@@ -153,38 +180,92 @@ impl LocatorHeaderFinder {
 }
 
 #[cfg(not(feature = "all_private"))]
-unsafe fn init_locatorheader_standard() -> *mut LocatorHeader {
-    let mmf = LocatorHeaderFinder::open_or_create_memory_mapped_file();
+unsafe fn init_locatorheader_standard() -> Result<*mut LocatorHeader, &'static str> {
+    let mmf = LocatorHeaderFinder::open_or_create_memory_mapped_file()?;
 
     // If the MMF previously existed, we need to read the real address from
     // the header, then close our mapping.
     if mmf.already_existed() {
-        let header_addr = (*mmf).data() as *mut LocatorHeader;
-        LOCATOR_HEADER_ADDRESS = (*header_addr)
-            .this_address
-            .load(core::sync::atomic::Ordering::Acquire);
+        let header = wait_for_initialised_header(mmf.data() as *mut LocatorHeader);
+        drop(mmf);
+        let header = header?;
+        LOCATOR_HEADER_ADDRESS.store(header, Ordering::Release);
 
         #[cfg(test)]
         LocatorHeaderFinder::set_last_find_reason(FindReason::PreviouslyExisted);
 
-        return unsafe { LOCATOR_HEADER_ADDRESS };
+        return Ok(header);
     }
 
     // Otherwise, we got a new MMF going, keep it alive forever.
+    let header = mmf.data() as *mut LocatorHeader;
+    (*header).initialize(mmf.length());
+    MMF = Some(mmf);
+    LOCATOR_HEADER_ADDRESS.store(header, Ordering::Release);
+
+    // Initialise first: other instances wait on the header while this runs.
     #[cfg(unix)]
     LocatorHeaderFinder::cleanup();
 
-    LOCATOR_HEADER_ADDRESS = mmf.data().cast();
-    (*LOCATOR_HEADER_ADDRESS).initialize(mmf.length());
-    MMF = Some(mmf);
-
     #[cfg(test)]
     LocatorHeaderFinder::set_last_find_reason(FindReason::Created);
-    LOCATOR_HEADER_ADDRESS
+    Ok(header)
+}
+
+/// Waits for the library instance that created the shared mapping to finish initialising it, and
+/// returns the address of the header in that instance's view.
+///
+/// The mapping starts zeroed and [`LocatorHeader::initialize`] writes `this_address` last, so a
+/// non-null value means the header is ready.
+#[cfg(not(feature = "all_private"))]
+unsafe fn wait_for_initialised_header(
+    mapped: *mut LocatorHeader,
+) -> Result<*mut LocatorHeader, &'static str> {
+    for attempt in 0..INITIALISATION_WAIT_ATTEMPTS {
+        let address = (*mapped).this_address.load(Ordering::Acquire);
+        if !address.is_null() {
+            return Ok(address);
+        }
+
+        if attempt < 16 {
+            yield_thread();
+        } else {
+            sleep_a_millisecond();
+        }
+    }
+
+    Err("Timed out waiting for another instance of Reloaded.Memory.Buffers to initialise the shared buffer locator.")
+}
+
+#[cfg(not(feature = "all_private"))]
+fn yield_thread() {
+    #[cfg(unix)]
+    unsafe {
+        libc::sched_yield();
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Threading::SwitchToThread();
+    }
+}
+
+#[cfg(not(feature = "all_private"))]
+fn sleep_a_millisecond() {
+    #[cfg(unix)]
+    unsafe {
+        libc::usleep(1000);
+    }
+
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Threading::Sleep(1);
+    }
 }
 
 #[cfg(any(target_os = "android", feature = "all_private"))]
-unsafe fn init_locatorheader_memorymappedfiles_unsupported() -> *mut LocatorHeader {
+unsafe fn init_locatorheader_memorymappedfiles_unsupported(
+) -> Result<*mut LocatorHeader, &'static str> {
     use crate::{internal::buffer_allocator::allocate, structs::params::BufferAllocatorSettings};
 
     let sys_info = get_sys_info();
@@ -199,13 +280,15 @@ unsafe fn init_locatorheader_memorymappedfiles_unsupported() -> *mut LocatorHead
 
     // This call is slow but saves on code space. Also handles case of
     // using part of the allocation as buffers well.
-    let allocation = allocate(&mut settings).unwrap();
-    LOCATOR_HEADER_ADDRESS = allocation.base_address.value as *mut LocatorHeader;
-    (*LOCATOR_HEADER_ADDRESS).initialize(allocation.size as usize);
+    let allocation =
+        allocate(&mut settings).map_err(|_| "Failed to allocate memory for the buffer locator.")?;
+    let header = allocation.base_address.value as *mut LocatorHeader;
+    (*header).initialize(allocation.size as usize);
+    LOCATOR_HEADER_ADDRESS.store(header, Ordering::Release);
 
     #[cfg(test)]
     LocatorHeaderFinder::set_last_find_reason(FindReason::Created);
-    LOCATOR_HEADER_ADDRESS
+    Ok(header)
 }
 
 #[cfg(test)]
@@ -225,6 +308,7 @@ mod tests {
     use crate::structs::internal::locator_header::LENGTH_OF_PREALLOCATED_CHUNKS;
     use crate::structs::internal::LocatorHeader;
     use crate::utilities::cached::get_sys_info;
+    use core::sync::atomic::Ordering;
 
     #[test]
     #[cfg(not(target_os = "android"))]
@@ -232,10 +316,41 @@ mod tests {
     fn find_should_return_address_when_previously_exists() {
         unsafe {
             LocatorHeaderFinder::reset();
-            let _map = LocatorHeaderFinder::open_or_create_memory_mapped_file();
 
-            let _unused = LocatorHeaderFinder::find();
+            // Another library instance created and initialised the locator.
+            let map = LocatorHeaderFinder::open_or_create_memory_mapped_file().unwrap();
+            assert!(!map.already_existed());
+            let header = map.data() as *mut LocatorHeader;
+            (*header).initialize(map.length());
+
+            let address = LocatorHeaderFinder::find().unwrap();
             assert_eq!(LAST_FIND_REASON, FindReason::PreviouslyExisted);
+            assert_eq!(address, header);
+            LocatorHeaderFinder::reset();
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    #[cfg(not(feature = "all_private"))]
+    fn find_should_wait_for_the_creator_to_finish_initialising() {
+        unsafe {
+            LocatorHeaderFinder::reset();
+
+            // Another library instance created the locator but has not initialised it yet.
+            let map = LocatorHeaderFinder::open_or_create_memory_mapped_file().unwrap();
+            let header = map.data() as usize;
+            let length = map.length();
+            let creator = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                (*(header as *mut LocatorHeader)).initialize(length);
+            });
+
+            let address = LocatorHeaderFinder::find().unwrap();
+            creator.join().unwrap();
+            assert_eq!(LAST_FIND_REASON, FindReason::PreviouslyExisted);
+            assert_eq!(address as usize, header);
+            LocatorHeaderFinder::reset();
         }
     }
 
@@ -244,10 +359,11 @@ mod tests {
         unsafe {
             LocatorHeaderFinder::reset();
 
-            let address = LocatorHeaderFinder::find();
+            let address = LocatorHeaderFinder::find().unwrap();
             assert!(!address.is_null());
 
             assert_eq!(LAST_FIND_REASON, FindReason::Created);
+            assert_eq!((*address).this_address.load(Ordering::Acquire), address);
         }
     }
 
@@ -256,10 +372,10 @@ mod tests {
         unsafe {
             LocatorHeaderFinder::reset();
 
-            let first_address = LocatorHeaderFinder::find();
+            let first_address = LocatorHeaderFinder::find().unwrap();
             let first_reason = LAST_FIND_REASON;
 
-            let second_address = LocatorHeaderFinder::find();
+            let second_address = LocatorHeaderFinder::find().unwrap();
             let second_reason = LAST_FIND_REASON;
 
             assert!(!first_address.is_null());
@@ -272,6 +388,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn find_should_create_one_locator_for_concurrent_callers() {
+        unsafe {
+            LocatorHeaderFinder::reset();
+        }
+
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| unsafe { LocatorHeaderFinder::find().unwrap() as usize })
+            })
+            .collect();
+        let addresses: Vec<_> = threads.into_iter().map(|x| x.join().unwrap()).collect();
+        assert!(addresses.iter().all(|&x| x == addresses[0]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[cfg(not(feature = "all_private"))]
+    fn cleanup_removes_files_of_dead_processes_from_the_scanned_directory() {
+        let directory = std::env::temp_dir().join(format!(
+            "reloaded-buffers-cleanup-test-{}",
+            get_sys_info().this_process_id
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+
+        // A process that has exited, and this (running) process.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+
+        let prefix = "Reloaded.Memory.Buffers.MemoryBuffer, PID ";
+        let dead_file = directory.join(format!("{}{}", prefix, dead_pid));
+        let live_file = directory.join(format!("{}{}", prefix, get_sys_info().this_process_id));
+        std::fs::write(&dead_file, []).unwrap();
+        std::fs::write(&live_file, []).unwrap();
+
+        LocatorHeaderFinder::cleanup_directory(directory.to_str().unwrap());
+
+        assert!(!dead_file.exists());
+        assert!(live_file.exists());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     // This is a placeholder test to test initialization. It's not a 1:1
     // translation of the C# test because Rust memory management is
     // different, so you'll need to adjust it to match your requirements.
@@ -280,7 +439,7 @@ mod tests {
         unsafe {
             LocatorHeaderFinder::reset();
 
-            let address = LocatorHeaderFinder::find();
+            let address = LocatorHeaderFinder::find().unwrap();
             assert!(!address.is_null());
 
             let header = &*address;

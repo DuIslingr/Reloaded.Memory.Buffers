@@ -114,7 +114,12 @@ impl Buffers {
     pub fn get_buffer(
         settings: &BufferSearchSettings,
     ) -> Result<SafeLocatorItem, BufferSearchError> {
-        unsafe { Self::get_buffer_recursive(settings, LocatorHeaderFinder::find()) }
+        let locator = unsafe { LocatorHeaderFinder::find() }.map_err(|text| BufferSearchError {
+            settings: *settings,
+            text,
+        })?;
+
+        unsafe { Self::get_buffer_recursive(settings, locator) }
     }
 
     /// Call this method in order to safely be able to overwrite existing code that was
