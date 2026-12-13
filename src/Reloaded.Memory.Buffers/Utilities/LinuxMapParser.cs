@@ -39,7 +39,7 @@ internal static class LinuxMapParser
                 freeRegions.Add(new MemoryMapEntry
                 {
                     StartAddress = lastEndAddress,
-                    EndAddress = entry.StartAddress - 1
+                    EndAddress = entry.StartAddress // Exclusive, like the ends in /proc/<pid>/maps.
                 });
             }
 

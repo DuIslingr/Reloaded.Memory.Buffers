@@ -37,7 +37,7 @@ public unsafe class LinuxMapParserTests
         var freeRegions = LinuxMapParser.GetFreeRegions(regions);
         freeRegions.Should().HaveCount(1);
         freeRegions[0].StartAddress.Should().Be((nuint)20);
-        freeRegions[0].EndAddress.Should().Be((nuint)29);
+        freeRegions[0].EndAddress.Should().Be((nuint)30);
     }
 
     [Fact]
@@ -54,9 +54,26 @@ public unsafe class LinuxMapParserTests
 
         freeRegions.Should().HaveCount(2);
         freeRegions[0].StartAddress.Should().Be((nuint)10);
-        freeRegions[0].EndAddress.Should().Be((nuint)19);
+        freeRegions[0].EndAddress.Should().Be((nuint)20);
         freeRegions[1].StartAddress.Should().Be((nuint)30);
-        freeRegions[1].EndAddress.Should().Be((nuint)39);
+        freeRegions[1].EndAddress.Should().Be((nuint)40);
+    }
+
+    [Fact]
+    public void GetFreeRegions_ExactFitGap_IsUsable()
+    {
+        var regions = new MemoryMapEntry[]
+        {
+            new() { StartAddress = 0, EndAddress = 0x1000 },
+            new() { StartAddress = 0x2000, EndAddress = Cached.GetMaxAddress() }
+        };
+
+        var gap = LinuxMapParser.GetFreeRegions(regions)[0];
+        Span<nuint> results = stackalloc nuint[4];
+        var candidates = Reloaded.Memory.Buffers.Internal.BufferAllocator.GetPossibleBufferAddresses(
+            0, Cached.GetMaxAddress(), gap.StartAddress, gap.EndAddress, 0x1000, 0x1000, results);
+
+        candidates.ToArray().Should().Contain((nuint)0x1000);
     }
 
     [Fact]
