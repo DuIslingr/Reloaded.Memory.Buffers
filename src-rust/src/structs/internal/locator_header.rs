@@ -91,13 +91,14 @@ impl LocatorHeader {
     fn initialize_remaining_space_as_buffers(&mut self, mut remaining_bytes: u32) {
         let mut num_items = 0u8;
         unsafe {
-            let buffer_address = (self.this_address.value as *mut u8).add(LENGTH);
+            let mut buffer_address = (self.this_address.value as *mut u8).add(LENGTH);
             let mut current_item = self.get_first_item();
 
             while remaining_bytes > 0 {
                 let this_length = min(LENGTH_OF_PREALLOCATED_CHUNKS, remaining_bytes);
                 *current_item = LocatorItem::new(buffer_address as usize, this_length);
                 current_item = current_item.offset(1);
+                buffer_address = buffer_address.add(this_length as usize);
                 remaining_bytes -= this_length;
                 num_items += 1;
             }
@@ -404,6 +405,33 @@ mod tests {
             expected_offset!(21, 13),
             offset_of!(LocatorHeader, num_items)
         );
+    }
+
+    #[test]
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    fn initialize_gives_each_preallocated_buffer_its_own_memory() {
+        let length = LENGTH + 3 * super::LENGTH_OF_PREALLOCATED_CHUNKS as usize + 100;
+        let layout = Layout::from_size_align(length, 8).unwrap();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        let header = unsafe { &mut *(ptr as *mut LocatorHeader) };
+        header.initialize(length);
+        assert_eq!(header.num_items, 4);
+
+        let mut expected_address = ptr as usize + LENGTH;
+        for index in 0..4 {
+            let item = unsafe { &*header.get_item(index) };
+            let expected_size = if index == 3 {
+                100
+            } else {
+                super::LENGTH_OF_PREALLOCATED_CHUNKS
+            };
+
+            assert_eq!({ item.base_address.value }, expected_address);
+            assert_eq!(item.size, expected_size);
+            expected_address += expected_size as usize;
+        }
+
+        unsafe { std::alloc::dealloc(ptr, layout) };
     }
 
     #[test]
