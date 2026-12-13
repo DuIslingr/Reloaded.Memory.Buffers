@@ -149,14 +149,16 @@ impl LocatorItem {
     /// This function is safe provided that the caller ensures that the buffer is large enough to hold the data.
     /// There is no error thrown if size is insufficient.
     pub unsafe fn append_code(&mut self, data: &[u8]) -> usize {
-        disable_write_xor_execute(self.base_address.value as *const u8, data.len());
         let address = self.base_address.value + self.position as usize;
         let data_len = data.len();
 
+        // Change protection on the bytes being written, which are past the start of the buffer
+        // once something has been appended.
+        disable_write_xor_execute(address as *const u8, data_len);
         copy_nonoverlapping(data.as_ptr(), address as *mut u8, data_len);
         self.position += data_len as u32;
 
-        restore_write_xor_execute(self.base_address.value as *const u8, data.len());
+        restore_write_xor_execute(address as *const u8, data_len);
         clear_instruction_cache(address as *mut u8, (address + data_len) as *mut u8);
         address
     }
@@ -182,14 +184,14 @@ impl LocatorItem {
     /// This function is safe provided that the caller ensures that the buffer is large enough to hold the data.
     /// There is no error thrown if size is insufficient.
     pub unsafe fn append_bytes(&mut self, data: &[u8]) -> usize {
-        disable_write_xor_execute(self.base_address.value as *const u8, data.len());
         let address = self.base_address.value + self.position as usize;
         let data_len = data.len();
 
+        disable_write_xor_execute(address as *const u8, data_len);
         copy_nonoverlapping(data.as_ptr(), address as *mut u8, data_len);
         self.position += data_len as u32;
 
-        restore_write_xor_execute(self.base_address.value as *const u8, data.len());
+        restore_write_xor_execute(address as *const u8, data_len);
         address
     }
 
@@ -216,11 +218,13 @@ impl LocatorItem {
     where
         T: Copy,
     {
-        disable_write_xor_execute(self.base_address.value as *const u8, size_of::<T>());
         let address = (self.base_address.value + self.position as usize) as *mut T;
-        *address = data;
+        disable_write_xor_execute(address as *const u8, size_of::<T>());
+
+        // Earlier appends of other sizes leave the position unaligned for T.
+        address.write_unaligned(data);
         self.position += size_of::<T>() as u32;
-        restore_write_xor_execute(self.base_address.value as *const u8, size_of::<T>());
+        restore_write_xor_execute(address as *const u8, size_of::<T>());
         address as usize
     }
 }
@@ -381,5 +385,27 @@ mod tests {
         // Assert
         assert_eq!(result, base_address.as_mut_ptr() as usize);
         assert_eq!(item.position, std::mem::size_of::<u32>() as u32);
+        assert_eq!(base_address[..4], 42u32.to_ne_bytes());
+    }
+
+    #[test]
+    fn append_copy_should_write_at_unaligned_positions() {
+        // Arrange
+        let mut base_address: [u64; 4] = [0; 4];
+        let base = base_address.as_mut_ptr() as *mut u8;
+        let mut item = LocatorItem::new(base as usize, 32);
+        let data: u64 = 0x1122_3344_5566_7788;
+
+        // Act
+        let result = unsafe {
+            item.append_bytes(&[0xFF]);
+            item.append_copy(data)
+        };
+
+        // Assert
+        assert_eq!(result, base as usize + 1);
+        assert_eq!(item.position, 9);
+        let written = unsafe { std::slice::from_raw_parts(base.add(1), 8) };
+        assert_eq!(written, data.to_ne_bytes());
     }
 }

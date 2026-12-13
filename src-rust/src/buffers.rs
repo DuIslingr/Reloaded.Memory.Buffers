@@ -5,7 +5,7 @@ use crate::structs::internal::LocatorHeader;
 use crate::structs::params::{BufferAllocatorSettings, BufferSearchSettings};
 use crate::structs::{PrivateAllocation, SafeLocatorItem};
 use crate::utilities::disable_write_xor_execute::{
-    disable_write_xor_execute, restore_write_xor_execute,
+    disable_write_xor_execute, restore_write_xor_execute, WriteXorExecuteGuard,
 };
 use crate::utilities::icache_clear::clear_instruction_cache;
 use crate::utilities::mathematics::round_up;
@@ -180,9 +180,10 @@ impl Buffers {
         size: usize,
         callback: fn(*const u8, *mut u8, usize),
     ) {
-        disable_write_xor_execute(target, size);
+        // Restores the protection even if the callback panics.
+        let guard = WriteXorExecuteGuard::new(target, size);
         callback(source, target, size);
-        restore_write_xor_execute(target, size);
+        drop(guard);
         clear_instruction_cache(target, target.wrapping_add(size));
     }
 }
