@@ -13,6 +13,13 @@ pub struct SafeLocatorItem {
 }
 
 impl SafeLocatorItem {
+    /// Wraps an item whose lock the caller holds; dropping the result releases the lock.
+    pub(crate) fn new(item: *mut LocatorItem) -> Self {
+        Self {
+            item: Cell::new(item),
+        }
+    }
+
     /// Appends the code to this buffer.
     /// This is same as [`append_bytes`] but automatically clears the instruction cache on given CPU.
     ///

@@ -160,7 +160,9 @@ unsafe fn init_locatorheader_standard() -> *mut LocatorHeader {
     // the header, then close our mapping.
     if mmf.already_existed() {
         let header_addr = (*mmf).data() as *mut LocatorHeader;
-        LOCATOR_HEADER_ADDRESS = (*header_addr).this_address.value;
+        LOCATOR_HEADER_ADDRESS = (*header_addr)
+            .this_address
+            .load(core::sync::atomic::Ordering::Acquire);
 
         #[cfg(test)]
         LocatorHeaderFinder::set_last_find_reason(FindReason::PreviouslyExisted);
@@ -288,9 +290,9 @@ mod tests {
                 / LENGTH_OF_PREALLOCATED_CHUNKS as f64)
                 .round() as u8;
 
-            assert_eq!(header.num_items, expected_num_items);
+            assert_eq!(header.num_items(), expected_num_items);
 
-            for i in 0..header.num_items {
+            for i in 0..header.num_items() {
                 let item = header.get_item(i as usize);
                 assert_eq!((*item).position, 0);
 

@@ -69,13 +69,13 @@ impl LocatorItem {
     /// Tries to acquire the lock.
     ///
     /// Returns true if the lock was successfully acquired, false otherwise.
-    pub fn try_lock(&mut self) -> bool {
+    pub fn try_lock(&self) -> bool {
         let was_taken = self.is_taken.swap(1, Ordering::SeqCst);
         was_taken == 0
     }
 
     /// Acquires the lock, blocking until it can do so.
-    pub fn lock(&mut self) {
+    pub fn lock(&self) {
         while !self.try_lock() {
             #[cfg(all(feature = "std", not(unix), not(windows)))]
             {
@@ -95,7 +95,7 @@ impl LocatorItem {
     }
 
     /// Unlocks the object in a thread-safe manner.
-    pub fn unlock(&mut self) {
+    pub fn unlock(&self) {
         // Need to amend C API if we ever need to do anything more here, since it forgets item.
         self.is_taken.store(0, Ordering::SeqCst);
     }
@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn try_lock_should_lock_item_when_lock_is_available() {
         // Arrange
-        let mut item = LocatorItem::new(0, 0);
+        let item = LocatorItem::new(0, 0);
 
         // Act
         let result = item.try_lock();
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn try_lock_should_not_lock_item_when_lock_is_already_acquired() {
         // Arrange
-        let mut item = LocatorItem::new(0, 0);
+        let item = LocatorItem::new(0, 0);
         item.try_lock();
 
         // Act
@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn lock_should_acquire_lock_when_lock_is_available() {
         // Arrange
-        let mut item = LocatorItem::new(0, 0);
+        let item = LocatorItem::new(0, 0);
 
         // Act
         item.lock();
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn unlock_should_release_lock_when_item_is_locked() {
         // Arrange
-        let mut item = LocatorItem::new(0, 0);
+        let item = LocatorItem::new(0, 0);
         item.lock();
 
         // Act
