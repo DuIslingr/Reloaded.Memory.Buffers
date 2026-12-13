@@ -157,6 +157,20 @@ public unsafe class BufferLocatorTests
     }
 
     [Fact]
+    public void SystemNativeLStat_ShouldReportOwnerAndType()
+    {
+        if (Polyfills.IsWindows())
+            return;
+
+        // The ownership checks read Mode and Uid at fixed offsets of the runtime's FileStatus.
+        using var map = LocatorHeaderFinder.OpenOrCreateMemoryMappedFile();
+        var status = stackalloc byte[256];
+        Posix.SystemNativeLStat(UnixMemoryMappedFile.BaseDir, status).Should().Be(0);
+        (*(int*)(status + 4) & 0xF000).Should().Be(0x4000);
+        (*(uint*)(status + 8)).Should().Be(Posix.getuid());
+    }
+
+    [Fact]
     public void CleanupPosix_ShouldDeleteFullPathOfAbandonedFilesOnly()
     {
         if (Polyfills.IsWindows())

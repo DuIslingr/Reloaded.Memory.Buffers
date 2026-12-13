@@ -85,6 +85,25 @@ internal static partial class Posix
     public static extern int flock(int fd, int operation);
 #endif
 
+    // The .NET runtime's own stat wrappers. Unlike libc's stat, their output (FileStatus) has the
+    // same layout on every platform: int Flags, int Mode, uint Uid, uint Gid, then fields we don't
+    // read. Not available outside .NET (Core), e.g. on Mono.
+#if NET7_0_OR_GREATER
+    [LibraryImport("libSystem.Native", EntryPoint = "SystemNative_LStat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    public static unsafe partial int SystemNativeLStat(string path, byte* output);
+#else
+    [DllImport("libSystem.Native", EntryPoint = "SystemNative_LStat", SetLastError = true)]
+    public static extern unsafe int SystemNativeLStat(string path, byte* output);
+#endif
+
+#if NET7_0_OR_GREATER
+    [LibraryImport("libSystem.Native", EntryPoint = "SystemNative_FStat", SetLastError = true)]
+    public static unsafe partial int SystemNativeFStat(nint fd, byte* output);
+#else
+    [DllImport("libSystem.Native", EntryPoint = "SystemNative_FStat", SetLastError = true)]
+    public static extern unsafe int SystemNativeFStat(nint fd, byte* output);
+#endif
+
     public const int LOCK_SH = 1;
     public const int LOCK_EX = 2;
     public const int LOCK_NB = 4;

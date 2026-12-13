@@ -18,6 +18,10 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     private const int EEXIST = 17; // Same value on Linux and macOS.
     private const uint PrivateDirectoryMode = 0x1C0; // 0700
     private const int MaxOpenAttempts = 4;
+    private const int S_IFMT = 0xF000;
+    private const int S_IFDIR = 0x4000;
+    private const int S_IFREG = 0x8000;
+    private const int FileStatusSize = 256; // Larger than the runtime's FileStatus on any version.
 
     /// <summary>
     ///     Directory holding the per-process locator files. Private to the current user (mode 0700), so other
@@ -123,8 +127,8 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     ///     Creation is exclusive (O_EXCL), so only one library instance in this process becomes the creator.
     ///     The creator holds a shared flock on the file for as long as it keeps it open, so a file nobody holds
     ///     a lock on was left behind by a process that exited (possibly an earlier one with our PID, whose
-    ///     header points into that process); it is removed and created anew. The Rust library follows the
-    ///     same protocol under the same lock.
+    ///     header points into that process); it is removed and created anew. A file that is not a regular
+    ///     file owned by us is replaced too. The Rust library follows the same protocol under the same lock.
     /// </remarks>
     private static FileStream OpenOrCreate(string filePath, out bool alreadyExisted)
     {
@@ -166,7 +170,7 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
                 continue;
             }
 
-            if (!IsAbandoned(GetDescriptor(stream)))
+            if (IsOwnedByUs(stream) && !IsAbandoned(GetDescriptor(stream)))
             {
                 alreadyExisted = true;
                 return stream;
@@ -239,32 +243,82 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
 
     /// <summary>
     ///     Creates the per-user directory (mode 0700) if needed and makes sure it belongs to the current user
-    ///     before anything inside it is trusted.
+    ///     before anything inside it is trusted, then does the same for <paramref name="baseDir" />.
     /// </summary>
     /// <param name="baseDir">The locator directory; its parent is the per-user directory.</param>
     /// <exception cref="IOException">The directory could not be created.</exception>
     /// <exception cref="UnauthorizedAccessException">The directory exists but is not owned by the current user.</exception>
     private static void EnsurePrivateDirectory(string baseDir)
     {
-        var userDir = Path.GetDirectoryName(baseDir)!;
-        if (Posix.mkdir(userDir, PrivateDirectoryMode) != 0)
-        {
-            var error = Marshal.GetLastWin32Error();
-            if (error != EEXIST)
-                throw new IOException($"Failed to create directory '{userDir}' (errno {error}).");
-
-            // lchown to our own uid succeeds only for the owner (and root), and does not follow symlinks,
-            // so this proves the existing entry was not planted by another user.
-            var uid = Posix.getuid();
-            var isSymlink = (File.GetAttributes(userDir) & FileAttributes.ReparsePoint) != 0;
-            if (isSymlink || Posix.lchown(userDir, uid, unchecked((uint)-1)) != 0)
-                throw new UnauthorizedAccessException($"'{userDir}' is not a directory owned by the current user; refusing to use it.");
-
-            // Fix up the mode in case it was created with a looser one.
-            if (Posix.chmod(userDir, PrivateDirectoryMode) != 0)
-                throw new UnauthorizedAccessException($"Failed to restrict permissions of '{userDir}' (errno {Marshal.GetLastWin32Error()}).");
-        }
-
-        Directory.CreateDirectory(baseDir);
+        // The locator directory is checked too: the per-user directory may have been writable by others
+        // before its mode was fixed. Locator files are checked when they are opened.
+        EnsurePrivateDirectoryEntry(Path.GetDirectoryName(baseDir)!);
+        EnsurePrivateDirectoryEntry(baseDir);
     }
+
+    private static void EnsurePrivateDirectoryEntry(string directory)
+    {
+        if (Posix.mkdir(directory, PrivateDirectoryMode) == 0)
+            return;
+
+        var error = Marshal.GetLastWin32Error();
+        if (error != EEXIST)
+            throw new IOException($"Failed to create directory '{directory}' (errno {error}).");
+
+        if (!IsOwnedDirectory(directory))
+            throw new UnauthorizedAccessException($"'{directory}' is not a directory owned by the current user; refusing to use it.");
+
+        // Fix up the mode in case it was created with a looser one.
+        if (Posix.chmod(directory, PrivateDirectoryMode) != 0)
+            throw new UnauthorizedAccessException($"Failed to restrict permissions of '{directory}' (errno {Marshal.GetLastWin32Error()}).");
+    }
+
+    /// <summary>
+    ///     True if <paramref name="path" /> is a directory (not a symlink to one) owned by the current user.
+    /// </summary>
+    /// <param name="path">Path of the directory.</param>
+    private static unsafe bool IsOwnedDirectory(string path)
+    {
+        var uid = Posix.getuid();
+        var status = stackalloc byte[FileStatusSize];
+        try
+        {
+            if (Posix.SystemNativeLStat(path, status) != 0)
+                return false;
+
+            return (GetMode(status) & S_IFMT) == S_IFDIR && GetUid(status) == uid;
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            // Without stat, change the owner to ourselves: that only succeeds for the owner, and lchown does
+            // not follow symlinks. Root may change any owner, so this proves nothing for root.
+            var isSymlink = (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+            return uid != 0 && !isSymlink && Posix.lchown(path, uid, unchecked((uint)-1)) == 0;
+        }
+    }
+
+    /// <summary>
+    ///     True if the open file is a regular file owned by the current user.
+    /// </summary>
+    /// <param name="stream">The open file.</param>
+    private static unsafe bool IsOwnedByUs(FileStream stream)
+    {
+        var status = stackalloc byte[FileStatusSize];
+        try
+        {
+            if (Posix.SystemNativeFStat(stream.SafeFileHandle.DangerousGetHandle(), status) != 0)
+                return false;
+
+            return (GetMode(status) & S_IFMT) == S_IFREG && GetUid(status) == Posix.getuid();
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            // Only we can create entries in the directories checked above.
+            return true;
+        }
+    }
+
+    private static unsafe int GetMode(byte* status) => *(int*)(status + 4);
+
+    private static unsafe uint GetUid(byte* status) => *(uint*)(status + 8);
 }
