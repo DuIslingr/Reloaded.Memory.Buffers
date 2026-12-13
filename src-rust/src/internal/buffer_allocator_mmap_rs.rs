@@ -68,13 +68,15 @@ unsafe fn try_allocate_buffer(
         entry.start_address,
         entry.end_address,
         settings.size as usize,
-        get_sys_info().get_allocation_granularity() as usize,
+        get_sys_info().allocation_granularity as usize,
         buffer,
     ) {
+        // The address is only a hint: the free regions come from an earlier snapshot, and with
+        // MAP_FIXED any mapping created there since then would be silently replaced. If the kernel
+        // places the mapping elsewhere, the check below drops (unmaps) it.
         let mmapoptions = MmapOptions::new(settings.size as usize)
             .map_err(|_x| "Failed to create mmap options")?
             .with_address(*addr)
-            .with_unsafe_flags(UnsafeMmapFlags::MAP_FIXED)
             .with_unsafe_flags(UnsafeMmapFlags::JIT);
 
         let map: Result<

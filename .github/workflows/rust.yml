@@ -42,6 +42,27 @@ jobs:
           rust_project_path: src-rust
           rust_branch: nightly
 
+  check-mmap-rs-targets:
+    # Targets that use the mmap-rs fallback allocator; nothing else builds that code.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-freebsd, aarch64-linux-android]
+    steps:
+      - uses: actions/checkout@v3
+        with:
+          submodules: recursive
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Check
+        working-directory: src-rust
+        shell: bash
+        run: |
+          target_env=$(echo "${{ matrix.target }}" | tr '-' '_')
+          export "CC_${target_env}=clang" "CFLAGS_${target_env}=--target=${{ matrix.target }}" "AR_${target_env}=ar"
+          cargo check --target ${{ matrix.target }} --lib --tests --features c_exports
+
   build-c-libs-linux:
     runs-on: ${{ matrix.os }}
     strategy:
