@@ -196,7 +196,7 @@ Code below shows basic use of `Memory Mapped Files`:
 
 !!! tip "Register the remainder of that (usually 64K) buffer after header as first [Items](#item) in the locator."
 
-!!! tip "On Linux & OSX we bind to real files; we use directory `/tmp/.reloaded-<uid>/memory.buffers` for this (`<uid>` is the numeric user id; the `.reloaded-<uid>` directory must be mode 0700 and owned by that user, so other users cannot plant locators), because on OSX there is no way to query open files to prevent memory leaks after crashes; and on Linux; some kernels don't allow executable shared memory objects."
+!!! tip "On Linux & OSX we bind to real files; we use directory `/tmp/.reloaded-<uid>/memory.buffers` for this (`<uid>` is the numeric user id; the `.reloaded-<uid>` and `memory.buffers` directories must be mode 0700, owned by that user and not symlinks, and an existing locator file must be a regular file owned by that user, so other users cannot plant locators), because on OSX there is no way to query open files to prevent memory leaks after crashes; and on Linux; some kernels don't allow executable shared memory objects."
 
 For the users implementing from other languages, here are the raw OS APIs for reference:  
 
@@ -205,7 +205,9 @@ For the users implementing from other languages, here are the raw OS APIs for re
 | Windows             | `CreateFileMapping`, `OpenFileMapping`, `MapViewOfFile`, `UnmapViewOfFile` |
 | Linux & OSX (Posix) | `open`, `close`, `mmap`, `munmap`                                          |
 
-!!! note "Exactly one library instance must create the locator: on Windows, call `CreateFileMapping` and treat `GetLastError() == ERROR_ALREADY_EXISTS` as 'previously existed'; on Linux & OSX, create the file with `O_CREAT | O_EXCL` and open it normally if that fails with `EEXIST`. A file last modified before the current process started was left by an earlier process with the same PID: delete it and create it again."
+!!! note "Exactly one library instance must create the locator: on Windows, call `CreateFileMapping` and treat `GetLastError() == ERROR_ALREADY_EXISTS` as 'previously existed'; on Linux & OSX, create the file with `O_CREAT | O_EXCL` and open it normally if that fails with `EEXIST`."
+
+!!! note "On Linux & OSX, the creator takes a shared `flock` on its locator file right after creating it, and holds it for as long as it keeps the file open (i.e. for the life of the process). A file on which `flock(LOCK_EX | LOCK_NB)` succeeds therefore has no live creator: it was left behind by an earlier process (possibly with the same PID), so delete it and create it again. Creating, checking, and deleting locator files (including [cleanup](#cleaning-up)) are done while holding an exclusive `flock` on the `memory.buffers` directory, so library instances in the same process cannot interleave these steps. The creator maps the file read/write/execute; if that is refused (e.g. `/tmp` mounted `noexec`), it maps it read/write and registers no items after the header."
 
 !!! note "The creator writes [This Header Address](#this-header-address) last, after the rest of the header and items. An instance that opens an existing locator waits until that field is non-zero before reading it."
 
@@ -296,7 +298,7 @@ The code for this might look something like the following:
 
 !!! warning "Given expected use is in hooking frameworks where crashes are expected to be common on dev machines."
 
-In these scenarios, we cannot waste memory. For both OSX and Linux, we look through `/tmp/.reloaded-<uid>/memory.buffers` for any unused mapping, and delete/unlink them.
+In these scenarios, we cannot waste memory. For both OSX and Linux, we look through `/tmp/.reloaded-<uid>/memory.buffers` for any unused mapping, and delete/unlink them. A file is unused if no one holds a lock on it (`flock(LOCK_EX | LOCK_NB)` succeeds); the check and the delete are done while holding the exclusive lock on the directory, so a locator created in between is never deleted. (Checking whether the PID is still running is not enough: the PID may have been reused.)
 
 In the reference library, the following code is ran upon successful opening of existing memory mapped file (i.e. only ever once per library instance).  
 
@@ -320,36 +322,26 @@ In the reference library, the following code is ran upon successful opening of e
     private static void CleanupPosix(string mmfDirectory, Action<string> deleteFile)
     {
         const string memoryMappedFilePrefix = "Reloaded.Memory.Buffers.MemoryBuffer, PID ";
-        var files = Directory.EnumerateFiles(mmfDirectory);
-    
-        foreach (var file in files)
+        using var directoryLock = UnixMemoryMappedFile.LockDirectory(mmfDirectory); // flock(LOCK_EX)
+        foreach (var file in Directory.EnumerateFiles(mmfDirectory))
         {
-            var fileName = Path.GetFileName(file);
-            if (!fileName.StartsWith(memoryMappedFilePrefix))
+            if (!Path.GetFileName(file).StartsWith(memoryMappedFilePrefix, StringComparison.Ordinal))
                 continue;
-    
-            // Extract PID from the file name
-            var pidStr = fileName.Substring(memoryMappedFilePrefix.Length);
-            if (!int.TryParse(pidStr, out var pid))
+
+            var fd = UnixMemoryMappedFile.OpenForLockCheck(file); // open(O_RDONLY | O_CLOEXEC)
+            if (fd < 0)
                 continue;
-    
-            // Check if the process is still running
-            if (!IsProcessRunning(pid))
-                deleteFile(file); // full path, not the bare file name
-        }
-    }
-    
-    private static bool IsProcessRunning(int pid)
-    {
-        try
-        {
-            Process.GetProcessById(pid);
-            return true;
-        }
-        catch (ArgumentException)
-        {
-            // Process is not running
-            return false;
+
+            try
+            {
+                // Nobody holds a lock on it, so its creator is gone.
+                if (UnixMemoryMappedFile.IsAbandoned(fd)) // flock(LOCK_EX | LOCK_NB) == 0
+                    deleteFile(file); // full path, not the bare file name
+            }
+            finally
+            {
+                Posix.close(fd);
+            }
         }
     }
     ```
@@ -360,6 +352,7 @@ In the reference library, the following code is ran upon successful opening of e
     // AI Generated.
     // Note: This is untested code, for reference only.
     // Note: This will only build on a Linux/OSX box due to included headers. You'll need to compile guard this.
+    // Note: Outdated: check for a lock on the file under the directory lock, as the C# version does, instead of the PID.
     #include <dirent.h>
     #include <sys/stat.h>
     #include <unistd.h>
