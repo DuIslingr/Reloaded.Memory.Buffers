@@ -10,7 +10,8 @@ namespace Reloaded.Memory.Buffers.Internal;
 /// </summary>
 internal static unsafe partial class LocatorHeaderFinder
 {
-    private static LocatorHeader* s_locatorHeaderAddress;
+    // Read without the lock on the fast path, so it is written with Volatile.Write once the header is ready.
+    private static nint s_locatorHeaderAddress;
     private static IMemoryMappedFile? s_mmf;
     private static object _lock = new();
 
@@ -28,33 +29,45 @@ internal static unsafe partial class LocatorHeaderFinder
     /// <exception cref="PlatformNotSupportedException">This operation is not supported on the current platform.</exception>
     internal static LocatorHeader* Find(out FindReason reason)
     {
-        if (s_locatorHeaderAddress != (LocatorHeader*)0)
+        var cached = (LocatorHeader*)Volatile.Read(ref s_locatorHeaderAddress);
+        if (cached != null)
         {
             reason = FindReason.Cached;
-            return s_locatorHeaderAddress;
+            return cached;
         }
 
         // Create or open the memory-mapped file
         lock (_lock)
         {
+            // Another thread may have finished while we waited for the lock.
+            cached = (LocatorHeader*)Volatile.Read(ref s_locatorHeaderAddress);
+            if (cached != null)
+            {
+                reason = FindReason.Cached;
+                return cached;
+            }
+
             IMemoryMappedFile mmf = OpenOrCreateMemoryMappedFile();
 
             // If the MMF previously existed, we need to read the real address from the header, then close
             // our mapping.
+            LocatorHeader* header;
             if (mmf.AlreadyExisted)
             {
-                s_locatorHeaderAddress = ((LocatorHeader*)mmf.Data)->ThisAddress;
+                header = ((LocatorHeader*)mmf.Data)->ThisAddress;
                 reason = FindReason.PreviouslyExisted;
                 mmf.Dispose();
-                return s_locatorHeaderAddress;
+                Volatile.Write(ref s_locatorHeaderAddress, (nint)header);
+                return header;
             }
 
             Cleanup();
             s_mmf = mmf;
-            s_locatorHeaderAddress = (LocatorHeader*)mmf.Data;
-            s_locatorHeaderAddress->Initialize(mmf.Length);
+            header = (LocatorHeader*)mmf.Data;
+            header->Initialize(mmf.Length);
             reason = FindReason.Created;
-            return s_locatorHeaderAddress;
+            Volatile.Write(ref s_locatorHeaderAddress, (nint)header);
+            return header;
         }
     }
 
@@ -80,7 +93,7 @@ internal static unsafe partial class LocatorHeaderFinder
     /// </summary>
     internal static void Reset()
     {
-        s_locatorHeaderAddress = (LocatorHeader*)0;
+        s_locatorHeaderAddress = 0;
         s_mmf?.Dispose();
         s_mmf = null;
     }

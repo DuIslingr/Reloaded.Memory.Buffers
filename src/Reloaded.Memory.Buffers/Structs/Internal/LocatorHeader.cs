@@ -108,17 +108,21 @@ internal unsafe struct LocatorHeader
     ///     Initializes the locator header values at a specific address.
     /// </summary>
     /// <param name="length">Number of bytes available.</param>
+    /// <remarks>
+    ///     <see cref="ThisAddress" /> is written last: other library instances that open the same shared mapping
+    ///     treat a non-zero value as "initialised".
+    /// </remarks>
     public void Initialize(int length)
     {
-        ThisAddress = (LocatorHeader*)Unsafe.AsPointer(ref this);
+        var self = (LocatorHeader*)Unsafe.AsPointer(ref this);
         NextLocatorPtr = null;
         _isLocked = 0;
         _flags = 0;
 
         byte numItems = 0;
         var remainingBytes = (uint)(length - Length);
-        var bufferAddress = (byte*)ThisAddress + Length;
-        LocatorItem* currentItem = ThisAddress->GetFirstItem();
+        var bufferAddress = (byte*)self + Length;
+        LocatorItem* currentItem = self->GetFirstItem();
 
         while (remainingBytes > 0)
         {
@@ -131,7 +135,16 @@ internal unsafe struct LocatorHeader
         }
 
         NumItems = numItems;
+        Volatile.Write(ref *(nint*)&self->ThisAddress, (nint)self);
     }
+
+    /// <summary>
+    ///     Reads <see cref="ThisAddress" /> with acquire semantics, so the rest of the header written
+    ///     by <see cref="Initialize" /> is visible once this returns non-null.
+    /// </summary>
+    /// <param name="header">The header to read from.</param>
+    public static LocatorHeader* ReadThisAddress(LocatorHeader* header)
+        => (LocatorHeader*)Volatile.Read(ref *(nint*)&header->ThisAddress);
 
     /// <summary>
     ///     Tries to acquire the lock.
@@ -263,22 +276,30 @@ internal unsafe struct LocatorHeader
     /// <returns>Address of next header.</returns>
     public LocatorHeader* GetNextLocator()
     {
+        // The pointer is read without the lock, so it is only published (with release semantics)
+        // after the new locator is fully initialised.
+        var self = (LocatorHeader*)Unsafe.AsPointer(ref this);
+        ref nint nextLocator = ref *(nint*)&self->NextLocatorPtr;
+
         // No-op if already exists.
-        if (HasNextLocator)
-            return NextLocatorPtr;
+        var next = (LocatorHeader*)Volatile.Read(ref nextLocator);
+        if (next != null)
+            return next;
 
         Lock();
         // Check again, in case it was created while we were waiting for the lock.
         try
         {
-            if (HasNextLocator)
-                return NextLocatorPtr;
+            next = (LocatorHeader*)Volatile.Read(ref nextLocator);
+            if (next != null)
+                return next;
 
             var allocSize = Cached.GetAllocationGranularity();
             var addr = Memory.Instance.Allocate((nuint)allocSize);
-            NextLocatorPtr = (LocatorHeader*)addr.Address;
-            NextLocatorPtr->Initialize((int)addr.Length);
-            return NextLocatorPtr;
+            next = (LocatorHeader*)addr.Address;
+            next->Initialize((int)addr.Length);
+            Volatile.Write(ref nextLocator, (nint)next);
+            return next;
         }
         finally
         {
