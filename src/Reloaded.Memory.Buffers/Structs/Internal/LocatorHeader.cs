@@ -196,8 +196,15 @@ internal unsafe struct LocatorHeader
         ref LocatorItem finalItem = ref Unsafe.Add(ref currentItem, NumItems);
         while (Unsafe.IsAddressLessThan(ref currentItem, ref finalItem))
         {
+            // The first CanUse is only a cheap filter: the owner of the item may advance Position and
+            // release it between that check and TryLock, so check again once we hold the lock.
             if (currentItem.CanUse(size, minAddress, maxAddress) && currentItem.TryLock())
-                return new SafeLocatorItem((LocatorItem*)Unsafe.AsPointer(ref currentItem));
+            {
+                if (currentItem.CanUse(size, minAddress, maxAddress))
+                    return new SafeLocatorItem((LocatorItem*)Unsafe.AsPointer(ref currentItem));
+
+                currentItem.Unlock();
+            }
 
             currentItem = ref Unsafe.Add(ref currentItem, 1);
         }
