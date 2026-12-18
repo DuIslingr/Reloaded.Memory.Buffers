@@ -46,10 +46,12 @@ public class BufferAllocatorTestsAllocationExternalProcess
 
         // Arrange
         using var target = new TemporaryProcess();
+        // The target's own limit: it need not be large address aware when the test process is.
+        var maxAddress = BufferAllocator.GetMaxWindowsAddress(target.Process);
         var settings = new BufferAllocatorSettings()
         {
-            MinAddress = Cached.GetMaxAddress() / 2,
-            MaxAddress = Cached.GetMaxAddress(),
+            MinAddress = maxAddress / 2,
+            MaxAddress = maxAddress,
             Size = 4096,
             TargetProcess = target.Process
         };

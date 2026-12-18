@@ -105,21 +105,59 @@ internal static partial class Posix
 
     // The .NET runtime's own stat wrappers. Unlike libc's stat, their output (FileStatus) has the
     // same layout on every platform: int Flags, int Mode, uint Uid, uint Gid, then fields we don't
-    // read. Not available outside .NET (Core), e.g. on Mono.
+    // read. Not available outside .NET (Core) and Mono.
 #if NET7_0_OR_GREATER
     [LibraryImport("libSystem.Native", EntryPoint = "SystemNative_LStat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     public static unsafe partial int SystemNativeLStat(string path, byte* output);
-#else
+#elif NET5_0_OR_GREATER
     [DllImport("libSystem.Native", EntryPoint = "SystemNative_LStat", SetLastError = true)]
     public static extern unsafe int SystemNativeLStat(string path, byte* output);
+#else
+    // .NET Core 3.1 and older name the library System.Native (and Mono maps that name to its own copy);
+    // .NET 5 added the lib prefix. These builds can run on either, so try both names.
+    private static volatile bool s_useOldSystemNativeName;
+
+    public static unsafe int SystemNativeLStat(string path, byte* output)
+    {
+        if (!s_useOldSystemNativeName)
+        {
+            try { return SystemNativeLStatNew(path, output); }
+            catch (DllNotFoundException) { s_useOldSystemNativeName = true; }
+        }
+
+        return SystemNativeLStatOld(path, output);
+    }
+
+    [DllImport("libSystem.Native", EntryPoint = "SystemNative_LStat", SetLastError = true)]
+    private static extern unsafe int SystemNativeLStatNew(string path, byte* output);
+
+    [DllImport("System.Native", EntryPoint = "SystemNative_LStat", SetLastError = true)]
+    private static extern unsafe int SystemNativeLStatOld(string path, byte* output);
 #endif
 
 #if NET7_0_OR_GREATER
     [LibraryImport("libSystem.Native", EntryPoint = "SystemNative_FStat", SetLastError = true)]
     public static unsafe partial int SystemNativeFStat(nint fd, byte* output);
-#else
+#elif NET5_0_OR_GREATER
     [DllImport("libSystem.Native", EntryPoint = "SystemNative_FStat", SetLastError = true)]
     public static extern unsafe int SystemNativeFStat(nint fd, byte* output);
+#else
+    public static unsafe int SystemNativeFStat(nint fd, byte* output)
+    {
+        if (!s_useOldSystemNativeName)
+        {
+            try { return SystemNativeFStatNew(fd, output); }
+            catch (DllNotFoundException) { s_useOldSystemNativeName = true; }
+        }
+
+        return SystemNativeFStatOld(fd, output);
+    }
+
+    [DllImport("libSystem.Native", EntryPoint = "SystemNative_FStat", SetLastError = true)]
+    private static extern unsafe int SystemNativeFStatNew(nint fd, byte* output);
+
+    [DllImport("System.Native", EntryPoint = "SystemNative_FStat", SetLastError = true)]
+    private static extern unsafe int SystemNativeFStatOld(nint fd, byte* output);
 #endif
 
     public const int LOCK_SH = 1;
