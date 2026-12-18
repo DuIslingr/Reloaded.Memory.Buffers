@@ -36,10 +36,17 @@ public struct BufferSearchSettings
     /// <param name="target">Target address.</param>
     /// <param name="size">Size required in the settings.</param>
     /// <returns>Settings that would satisfy this search.</returns>
-    public static BufferSearchSettings FromProximity(nuint proximity, nuint target, nuint size) => new()
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="size"/> is larger than <see cref="uint.MaxValue"/>.</exception>
+    public static BufferSearchSettings FromProximity(nuint proximity, nuint target, nuint size)
     {
-        MaxAddress = Mathematics.AddWithOverflowCap(target, proximity),
-        MinAddress = Mathematics.SubtractWithUnderflowCap(target, proximity),
-        Size = (uint)size
-    };
+        if (size > uint.MaxValue)
+            BufferAllocatorSettings.ThrowSizeTooLarge(nameof(size));
+
+        return new()
+        {
+            MaxAddress = Mathematics.AddWithOverflowCap(target, proximity),
+            MinAddress = Mathematics.SubtractWithUnderflowCap(target, proximity),
+            Size = (uint)size
+        };
+    }
 }

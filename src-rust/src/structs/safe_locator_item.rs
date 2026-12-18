@@ -9,10 +9,27 @@ use core::cell::Cell;
 /// Unsafe.
 #[repr(C)]
 pub struct SafeLocatorItem {
-    pub item: Cell<*mut LocatorItem>,
+    /// The locked item. Not public: dropping releases its lock, so it must point at an item this
+    /// value has locked.
+    pub(crate) item: Cell<*mut LocatorItem>,
 }
 
 impl SafeLocatorItem {
+    /// Wraps an item whose lock the caller holds; dropping the result releases the lock.
+    pub(crate) fn new(item: *mut LocatorItem) -> Self {
+        Self {
+            item: Cell::new(item),
+        }
+    }
+
+    /// Returns the locked item, e.g. to read its address or remaining space.
+    ///
+    /// The pointer is valid while this value is alive. Do not unlock the item through it; dropping
+    /// this value does that.
+    pub fn item(&self) -> *const LocatorItem {
+        self.item.get()
+    }
+
     /// Appends the code to this buffer.
     /// This is same as [`append_bytes`] but automatically clears the instruction cache on given CPU.
     ///
@@ -69,7 +86,7 @@ impl SafeLocatorItem {
     where
         T: Copy,
     {
-        (*self.item.get()).append_copy(data)
+        (*self.item.get()).append_copy(*data)
     }
 }
 
@@ -80,5 +97,29 @@ impl Drop for SafeLocatorItem {
             // Need to amend C API if we ever need to do anything more here, since it forgets item.
             (*self.item.get()).unlock();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_copy_should_write_the_value() {
+        let mut buffer: [u64; 4] = [0; 4];
+        let mut item = LocatorItem::new(buffer.as_mut_ptr() as usize, 32);
+        item.lock();
+        let value: u32 = 0xAABB_CCDD;
+
+        let address = {
+            let safe_item = SafeLocatorItem::new(&mut item);
+            unsafe { safe_item.append_copy(&value) }
+        };
+
+        assert_eq!(address, buffer.as_ptr() as usize);
+        assert_eq!(item.position, 4);
+        let written = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, 4) };
+        assert_eq!(written, value.to_ne_bytes());
+        assert!(!item.is_taken());
     }
 }

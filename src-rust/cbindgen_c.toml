@@ -11,8 +11,10 @@ language = "C"
 # default: doesn't emit anything
 header = """
 #ifdef _MSC_VER
-#define PACKED
-    #pragma pack(push, 1)
+    /* MSVC has no packed attribute, and a global #pragma pack would also pack the structs that are not
+       packed in Rust. The only packed type, Unaligned_usize, is used inside LocatorItem, which C code only
+       handles through pointers; its field offsets are the same either way. */
+    #define PACKED
 #else
     #define PACKED __attribute__((packed))
 #endif

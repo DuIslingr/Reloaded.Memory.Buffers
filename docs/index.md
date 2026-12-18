@@ -199,8 +199,8 @@ Note: Rust/C port also works with FreeBSD (untested), and has partial [(limited)
 	let item = Buffers::allocate_private_memory(&mut settings).unwrap();
 
 	// You have allocated memory in first 2GiB of address space.
-	assert!(item.base_address.as_ptr() != std::ptr::null_mut());
-	assert!(item.size >= settings.size as usize);
+	assert!(item.base_address().as_ptr() != std::ptr::null_mut());
+	assert!(item.size() >= settings.size as usize);
 	```
 
 === "C/C++"

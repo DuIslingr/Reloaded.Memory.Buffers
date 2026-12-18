@@ -35,11 +35,16 @@ impl BufferSearchSettings {
     /// # Returns
     ///
     /// * `BufferSearchSettings` - Settings that would satisfy this search.
+    ///
+    /// # Remarks
+    ///
+    /// Sizes that do not fit in a `u32` are capped at `u32::MAX`, which no buffer can satisfy,
+    /// so the search fails instead of returning a smaller buffer than asked for.
     pub fn from_proximity(proximity: usize, target: usize, size: usize) -> Self {
         Self {
             max_address: mathematics::add_with_overflow_cap(target, proximity),
             min_address: mathematics::subtract_with_underflow_cap(target, proximity),
-            size: size as u32,
+            size: u32::try_from(size).unwrap_or(u32::MAX),
         }
     }
 }
@@ -78,5 +83,12 @@ mod tests {
             mathematics::subtract_with_underflow_cap(target, proximity)
         );
         assert_eq!(settings.size, size as u32);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn from_proximity_should_not_truncate_large_sizes() {
+        let settings = BufferSearchSettings::from_proximity(1000, 2000, 0x1_0000_1000);
+        assert_eq!(settings.size, u32::MAX);
     }
 }

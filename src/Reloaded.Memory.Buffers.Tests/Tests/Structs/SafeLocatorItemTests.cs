@@ -45,4 +45,43 @@ public unsafe class SafeLocatorItemTests
         int* ptr = (int*)address;
         (*ptr).Should().Be(testData);
     }
+
+    [Fact]
+    public void AppendBlittableData_ShouldAdvancePosition()
+    {
+        const int length = 8;
+
+        // Arrange
+        var buffer = stackalloc byte[length];
+        var locatorItem = new LocatorItem((nuint)buffer, length);
+        var safeLocatorItem = new SafeLocatorItem(&locatorItem);
+
+        // Act
+        nuint first = safeLocatorItem.Append(111);
+        nuint second = safeLocatorItem.Append(222);
+
+        // Assert
+        second.Should().Be(first + sizeof(int));
+        locatorItem.Position.Should().Be((uint)(sizeof(int) * 2));
+        (*(int*)first).Should().Be(111);
+        (*(int*)second).Should().Be(222);
+    }
+
+    [Fact]
+    public void Dispose_Twice_ShouldNotReleaseNextOwnersLock()
+    {
+        // Arrange
+        var buffer = stackalloc byte[16];
+        var locatorItem = new LocatorItem((nuint)buffer, 16);
+        locatorItem.TryLock();
+        var first = new SafeLocatorItem(&locatorItem);
+
+        // Act: first owner releases, a new owner takes the item, first owner disposes again.
+        first.Dispose();
+        locatorItem.TryLock().Should().BeTrue();
+        first.Dispose();
+
+        // Assert
+        locatorItem.IsTaken.Should().BeTrue();
+    }
 }

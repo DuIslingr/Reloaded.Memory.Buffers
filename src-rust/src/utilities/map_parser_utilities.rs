@@ -51,10 +51,11 @@ pub fn get_free_regions<T: MemoryMapEntryTrait>(regions: &[T]) -> Vec<MemoryMapE
     let mut free_regions = Vec::with_capacity(regions.len() + 2); // +2 for start and finish
 
     for entry in regions.iter() {
+        // End addresses are exclusive, like those of the mapped regions.
         if entry.start_address() > last_end_address {
             free_regions.push(MemoryMapEntry {
                 start_address: last_end_address,
-                end_address: entry.start_address() - 1,
+                end_address: entry.start_address(),
             });
         }
 
@@ -97,7 +98,7 @@ mod tests {
         let free_regions = get_free_regions(&regions);
         assert_eq!(free_regions.len(), 1);
         assert_eq!(free_regions[0].start_address, 20);
-        assert_eq!(free_regions[0].end_address, 29);
+        assert_eq!(free_regions[0].end_address, 30);
     }
 
     #[test]
@@ -110,8 +111,8 @@ mod tests {
         let free_regions = get_free_regions(&regions);
         assert_eq!(free_regions.len(), 2);
         assert_eq!(free_regions[0].start_address, 10);
-        assert_eq!(free_regions[0].end_address, 19);
+        assert_eq!(free_regions[0].end_address, 20);
         assert_eq!(free_regions[1].start_address, 30);
-        assert_eq!(free_regions[1].end_address, 39);
+        assert_eq!(free_regions[1].end_address, 40);
     }
 }

@@ -66,3 +66,25 @@ pub(crate) fn restore_write_xor_execute(address: *const u8, size: usize) {
         );
     }
 }
+
+/// Disables write XOR execute protection for a range on creation, and restores it when dropped,
+/// including when a panic unwinds through the code that writes to the range.
+pub(crate) struct WriteXorExecuteGuard {
+    address: *const u8,
+    size: usize,
+}
+
+impl WriteXorExecuteGuard {
+    #[inline(always)]
+    pub(crate) fn new(address: *const u8, size: usize) -> Self {
+        disable_write_xor_execute(address, size);
+        Self { address, size }
+    }
+}
+
+impl Drop for WriteXorExecuteGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        restore_write_xor_execute(self.address, self.size);
+    }
+}

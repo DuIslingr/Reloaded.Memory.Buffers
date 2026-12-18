@@ -21,6 +21,7 @@ internal static partial class BufferAllocator
         for (int x = 0; x < settings.RetryCount; x++)
         {
             // Until we get all of the pages.
+            bool mapFailed = false;
             var regions = LinuxMapParser.GetFreeRegions(settings.TargetProcess);
             foreach (MemoryMapEntry region in regions)
             {
@@ -29,15 +30,20 @@ internal static partial class BufferAllocator
                     break;
 
                 // Add the page and increment address iterator to go to next page.
-                if (TryAllocateBuffer(region, settings, out var item))
+                if (TryAllocateBuffer(region, settings, ref mapFailed, out var item))
                     return item;
             }
+
+            // Re-reading the memory map only helps if an mmap failed (something else took the
+            // region in the meantime); otherwise the next pass finds the same nothing.
+            if (!mapFailed)
+                break;
         }
 
         throw new MemoryBufferAllocationException(settings.MinAddress, settings.MaxAddress, (int)settings.Size);
     }
 
-    private static bool TryAllocateBuffer(MemoryMapEntry entry, BufferAllocatorSettings settings, out LocatorItem result)
+    private static bool TryAllocateBuffer(MemoryMapEntry entry, BufferAllocatorSettings settings, ref bool mapFailed, out LocatorItem result)
     {
         result = default;
 
@@ -49,12 +55,16 @@ internal static partial class BufferAllocator
             nint allocated = Posix.mmap(addr, (nuint)settings.Size, (int)MemoryProtection.ReadWriteExecute, 0x100022, -1, 0);
 
             if (allocated == -1)
+            {
+                mapFailed = true;
                 continue;
+            }
 
             // Just in case, for older kernels;
             if ((nuint)allocated != addr)
             {
                 Posix.munmap((nuint)allocated, settings.Size);
+                mapFailed = true;
                 continue;
             }
 

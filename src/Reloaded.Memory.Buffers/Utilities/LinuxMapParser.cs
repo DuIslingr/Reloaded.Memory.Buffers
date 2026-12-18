@@ -39,7 +39,7 @@ internal static class LinuxMapParser
                 freeRegions.Add(new MemoryMapEntry
                 {
                     StartAddress = lastEndAddress,
-                    EndAddress = entry.StartAddress - 1
+                    EndAddress = entry.StartAddress // Exclusive, like the ends in /proc/<pid>/maps.
                 });
             }
 
@@ -68,7 +68,44 @@ internal static class LinuxMapParser
     public static ArrayRentalSlice<MemoryMapEntry> ParseMemoryMap(int processId)
     {
         var mapsPath = $"/proc/{processId}/maps";
-        return ParseMemoryMap(File.ReadAllLines(mapsPath));
+        return ParseMemoryMap(File.ReadAllText(mapsPath).AsSpan());
+    }
+
+    /// <summary>
+    /// Parses the contents of the /proc/self/maps file and returns an array of memory mapping entries.
+    /// </summary>
+    /// <param name="text">Full text of /proc/self/maps or equivalent.</param>
+    /// <returns>An array of memory mapping entries.</returns>
+    /// <exception cref="FormatException">One of the lines in the memory map could not be correctly parsed.</exception>
+    /// <remarks>Parses the text in place instead of allocating a string per line.</remarks>
+    public static ArrayRentalSlice<MemoryMapEntry> ParseMemoryMap(ReadOnlySpan<char> text)
+    {
+        var lineCount = 0;
+        var remaining = text;
+        while (!remaining.IsEmpty)
+        {
+            var newLine = remaining.IndexOf('\n');
+            var line = newLine == -1 ? remaining : remaining.Slice(0, newLine);
+            if (!line.IsEmpty)
+                lineCount++;
+
+            remaining = newLine == -1 ? default : remaining.Slice(newLine + 1);
+        }
+
+        var items = new ArrayRental<MemoryMapEntry>(lineCount);
+        var index = 0;
+        remaining = text;
+        while (!remaining.IsEmpty)
+        {
+            var newLine = remaining.IndexOf('\n');
+            var line = newLine == -1 ? remaining : remaining.Slice(0, newLine);
+            if (!line.IsEmpty)
+                items.Array.DangerousGetReferenceAt(index++) = ParseMemoryMapEntry(line);
+
+            remaining = newLine == -1 ? default : remaining.Slice(newLine + 1);
+        }
+
+        return new ArrayRentalSlice<MemoryMapEntry>(items, lineCount);
     }
 
     /// <summary>
@@ -86,10 +123,11 @@ internal static class LinuxMapParser
         return new ArrayRentalSlice<MemoryMapEntry>(items, lines.Length);
     }
 
-    internal static MemoryMapEntry ParseMemoryMapEntry(string line)
+    internal static MemoryMapEntry ParseMemoryMapEntry(string line) => ParseMemoryMapEntry(line.AsSpan());
+
+    internal static MemoryMapEntry ParseMemoryMapEntry(ReadOnlySpan<char> lineSpan)
     {
         // Example line: "7f9c89991000-7f9c89993000 r--p 00000000 08:01 3932177                    /path/to/file"
-        ReadOnlySpan<char> lineSpan = line.AsSpan();
         var dashIndex = lineSpan.IndexOf('-');
         if (dashIndex == -1)
             ThrowHelpers.ThrowLinuxBadMemoryMapEntry();

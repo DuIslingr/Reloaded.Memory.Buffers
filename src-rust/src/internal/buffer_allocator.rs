@@ -10,7 +10,17 @@ use crate::utilities::mathematics::{
 pub fn allocate(
     settings: &mut BufferAllocatorSettings,
 ) -> Result<LocatorItem, BufferAllocationError> {
-    settings.sanitize();
+    settings.sanitize()?;
+
+    // Only the Windows allocator can allocate in another process; the others would return memory
+    // in this one.
+    #[cfg(not(target_os = "windows"))]
+    if settings.target_process_id != crate::utilities::cached::get_sys_info().this_process_id {
+        return Err(BufferAllocationError::new(
+            *settings,
+            "Allocating in another process is only supported on Windows",
+        ));
+    }
 
     #[cfg(target_os = "windows")]
     return crate::internal::buffer_allocator_windows::allocate_windows(settings);
@@ -326,6 +336,15 @@ mod tests {
         assert_ne!(base_addr, 0);
         assert!(item.size >= settings.size);
         free(item);
+    }
+
+    #[test]
+    #[cfg(not(all(target_os = "windows", feature = "external_processes")))]
+    fn allocate_should_reject_other_processes() {
+        let mut settings = BufferAllocatorSettings::new();
+        settings.target_process_id = get_sys_info().this_process_id.wrapping_add(1);
+
+        assert!(allocate(&mut settings).is_err());
     }
 
     // For testing use only.

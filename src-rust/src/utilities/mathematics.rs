@@ -18,6 +18,26 @@ pub fn round_up<T: Into<usize>>(number: usize, multiple: T) -> usize {
     number + multiple - remainder
 }
 
+/// Rounds up a specified number to the next multiple of X, or returns `None` if the result does not
+/// fit in a `usize`.
+///
+/// # Arguments
+///
+/// * `number` - The number to round up.
+/// * `multiple` - The multiple the number should be rounded to.
+pub fn checked_round_up(number: usize, multiple: usize) -> Option<usize> {
+    if multiple == 0 {
+        return Some(number);
+    }
+
+    let remainder = number % multiple;
+    if remainder == 0 {
+        return Some(number);
+    }
+
+    number.checked_add(multiple - remainder)
+}
+
 /// Rounds down a specified number to the previous multiple of X.
 ///
 /// # Arguments

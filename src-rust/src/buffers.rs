@@ -5,7 +5,7 @@ use crate::structs::internal::LocatorHeader;
 use crate::structs::params::{BufferAllocatorSettings, BufferSearchSettings};
 use crate::structs::{PrivateAllocation, SafeLocatorItem};
 use crate::utilities::disable_write_xor_execute::{
-    disable_write_xor_execute, restore_write_xor_execute,
+    disable_write_xor_execute, restore_write_xor_execute, WriteXorExecuteGuard,
 };
 use crate::utilities::icache_clear::clear_instruction_cache;
 use crate::utilities::mathematics::round_up;
@@ -33,11 +33,15 @@ impl Buffers {
         settings: &mut BufferAllocatorSettings,
     ) -> Result<PrivateAllocation, BufferAllocationError> {
         let alloc = buffer_allocator::allocate(settings)?;
-        Ok(PrivateAllocation::new(
-            NonNull::new(alloc.base_address.value as *mut u8).unwrap(),
-            alloc.size as usize,
-            settings.target_process_id,
-        ))
+
+        // The allocator just made this allocation, in this process or the target one.
+        unsafe {
+            Ok(PrivateAllocation::new(
+                NonNull::new(alloc.base_address.value as *mut u8).unwrap(),
+                alloc.size as usize,
+                settings.target_process_id,
+            ))
+        }
     }
 
     /// Gets a buffer with user specified requirements and provided alignment.
@@ -75,7 +79,14 @@ impl Buffers {
 
         // Adjust the size to include potential extra space for alignment.
         let mut new_settings = *settings;
-        new_settings.size += max_misalignment;
+        new_settings.size =
+            settings
+                .size
+                .checked_add(max_misalignment)
+                .ok_or(BufferSearchError {
+                    settings: *settings,
+                    text: "Size plus alignment does not fit in 32 bits",
+                })?;
 
         let result = Self::get_buffer(&new_settings)?;
         unsafe {
@@ -114,7 +125,12 @@ impl Buffers {
     pub fn get_buffer(
         settings: &BufferSearchSettings,
     ) -> Result<SafeLocatorItem, BufferSearchError> {
-        unsafe { Self::get_buffer_recursive(settings, LocatorHeaderFinder::find()) }
+        let locator = unsafe { LocatorHeaderFinder::find() }.map_err(|text| BufferSearchError {
+            settings: *settings,
+            text,
+        })?;
+
+        unsafe { Self::get_buffer_recursive(settings, locator) }
     }
 
     /// Call this method in order to safely be able to overwrite existing code that was
@@ -175,9 +191,10 @@ impl Buffers {
         size: usize,
         callback: fn(*const u8, *mut u8, usize),
     ) {
-        disable_write_xor_execute(target, size);
+        // Restores the protection even if the callback panics.
+        let guard = WriteXorExecuteGuard::new(target, size);
         callback(source, target, size);
-        restore_write_xor_execute(target, size);
+        drop(guard);
         clear_instruction_cache(target, target.wrapping_add(size));
     }
 }
@@ -240,6 +257,7 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn allocate_private_memory_in_2gib() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let mut settings = BufferAllocatorSettings::new();
         settings.min_address = 0;
         settings.max_address = std::i32::MAX as usize;
@@ -248,11 +266,12 @@ mod tests {
         assert!(result.is_ok());
 
         let item = result.unwrap();
-        assert!(item.size >= settings.size as usize);
+        assert!(item.size() >= settings.size as usize);
     }
 
     #[test]
     fn allocate_private_memory_up_to_max_address() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let mut settings = BufferAllocatorSettings::new();
         settings.min_address = get_sys_info().max_address / 2;
         settings.max_address = get_sys_info().max_address;
@@ -261,12 +280,13 @@ mod tests {
         assert!(result.is_ok());
 
         let item = result.unwrap();
-        assert!(item.size >= settings.size as usize);
+        assert!(item.size() >= settings.size as usize);
     }
 
     /// Baseline test to ensure that the buffer get logic is ok.
     #[test]
     fn get_buffer_baseline() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -285,6 +305,7 @@ mod tests {
 
     #[test]
     fn test_append_unaligned() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -315,6 +336,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn memory_is_executable_x64() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -331,8 +353,8 @@ mod tests {
         ];
 
         unsafe {
-            let code_ptr = (*item.item.get()).base_address.value as *mut u8;
-            item.append_code(&code);
+            // The item may be reused and already hold code, so run what append_code wrote.
+            let code_ptr = item.append_code(&code);
 
             // Cast the buffer to a function pointer and execute it.
             let func: extern "C" fn() -> u64 = std::mem::transmute(code_ptr);
@@ -346,6 +368,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn memory_is_executable_aarch64() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -364,8 +387,8 @@ mod tests {
         ];
 
         unsafe {
-            let code_ptr = (*item.item.get()).base_address.value as *mut u8;
-            item.append_code(&code);
+            // The item may be reused and already hold code, so run what append_code wrote.
+            let code_ptr = item.append_code(&code);
 
             // Cast the buffer to a function pointer and execute it.
             let func: extern "C" fn() -> u64 = std::mem::transmute(code_ptr);
@@ -381,6 +404,7 @@ mod tests {
     #[case(128)]
     #[case(256)]
     fn get_buffer_aligned_test(#[case] alignment: u32) {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         let settings = BufferSearchSettings {
             min_address: (get_sys_info().max_address / 2),
             max_address: get_sys_info().max_address,
@@ -408,9 +432,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn get_buffer_aligned_should_reject_size_overflow() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
+        let settings = BufferSearchSettings {
+            min_address: 0,
+            max_address: get_sys_info().max_address,
+            size: u32::MAX - 10,
+        };
+
+        assert!(Buffers::get_buffer_aligned(&settings, 64).is_err());
+    }
+
+    #[test]
+    fn allocate_private_memory_should_reject_sizes_too_large_to_round() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
+        let mut settings = BufferAllocatorSettings::new();
+        settings.size = u32::MAX;
+
+        assert!(Buffers::allocate_private_memory(&mut settings).is_err());
+    }
+
     // This works on MacOS, I just don't know what to use as a consistent address for this test.
     #[test]
     fn get_buffer_with_proximity() {
+        let _guard = LocatorHeaderFinder::lock_for_test();
         const SIZE: usize = 4096;
         let base_address = get_sys_info().max_address - (std::i32::MAX as usize);
 

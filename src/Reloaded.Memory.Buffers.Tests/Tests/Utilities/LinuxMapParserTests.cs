@@ -37,7 +37,7 @@ public unsafe class LinuxMapParserTests
         var freeRegions = LinuxMapParser.GetFreeRegions(regions);
         freeRegions.Should().HaveCount(1);
         freeRegions[0].StartAddress.Should().Be((nuint)20);
-        freeRegions[0].EndAddress.Should().Be((nuint)29);
+        freeRegions[0].EndAddress.Should().Be((nuint)30);
     }
 
     [Fact]
@@ -54,9 +54,26 @@ public unsafe class LinuxMapParserTests
 
         freeRegions.Should().HaveCount(2);
         freeRegions[0].StartAddress.Should().Be((nuint)10);
-        freeRegions[0].EndAddress.Should().Be((nuint)19);
+        freeRegions[0].EndAddress.Should().Be((nuint)20);
         freeRegions[1].StartAddress.Should().Be((nuint)30);
-        freeRegions[1].EndAddress.Should().Be((nuint)39);
+        freeRegions[1].EndAddress.Should().Be((nuint)40);
+    }
+
+    [Fact]
+    public void GetFreeRegions_ExactFitGap_IsUsable()
+    {
+        var regions = new MemoryMapEntry[]
+        {
+            new() { StartAddress = 0, EndAddress = 0x1000 },
+            new() { StartAddress = 0x2000, EndAddress = Cached.GetMaxAddress() }
+        };
+
+        var gap = LinuxMapParser.GetFreeRegions(regions)[0];
+        Span<nuint> results = stackalloc nuint[4];
+        var candidates = Reloaded.Memory.Buffers.Internal.BufferAllocator.GetPossibleBufferAddresses(
+            0, Cached.GetMaxAddress(), gap.StartAddress, gap.EndAddress, 0x1000, 0x1000, results);
+
+        candidates.ToArray().Should().Contain((nuint)0x1000);
     }
 
     [Fact]
@@ -111,6 +128,34 @@ public unsafe class LinuxMapParserTests
         result.Span[0].EndAddress.Should().Be((nuint)0x7f9c89993000);
         result.Span[1].StartAddress.Should().Be((nuint)0x7f9c89994000);
         result.Span[1].EndAddress.Should().Be((nuint)0x7f9c89995000);
+    }
+
+    [Fact]
+    public void ParseMemoryMap_Text_ReturnsCorrectEntries()
+    {
+        if (sizeof(nuint) < 8) return;
+
+        var text = "7f9c89991000-7f9c89993000 r--p 00000000 08:01 3932177                    /path/to/file\n" +
+                   "7f9c89994000-7f9c89995000 r--p 00000000 08:01 3932178                    /path/with spaces, PID 1\n";
+        using var result = LinuxMapParser.ParseMemoryMap(text.AsSpan());
+
+        result.Length.Should().Be(2);
+        result.Span[0].StartAddress.Should().Be((nuint)0x7f9c89991000);
+        result.Span[0].EndAddress.Should().Be((nuint)0x7f9c89993000);
+        result.Span[1].StartAddress.Should().Be((nuint)0x7f9c89994000);
+        result.Span[1].EndAddress.Should().Be((nuint)0x7f9c89995000);
+    }
+
+    [Fact]
+    public void ParseMemoryMap_CurrentProcess_ReturnsSortedEntries()
+    {
+        if (!Polyfills.IsLinux()) return;
+
+        var pid = Polyfills.GetProcessId();
+        using var fromFile = LinuxMapParser.ParseMemoryMap(pid);
+        fromFile.Length.Should().BeGreaterThan(0);
+        for (int x = 1; x < fromFile.Length; x++)
+            ((ulong)fromFile.Span[x].StartAddress).Should().BeGreaterOrEqualTo((ulong)fromFile.Span[x - 1].EndAddress);
     }
 
     [Fact]

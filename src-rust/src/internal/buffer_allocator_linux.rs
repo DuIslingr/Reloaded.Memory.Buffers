@@ -16,7 +16,11 @@ pub fn allocate_linux(
     settings: &BufferAllocatorSettings,
 ) -> Result<LocatorItem, BufferAllocationError> {
     for _ in 0..settings.retry_count {
-        let regions = get_free_regions_from_process_id(settings.target_process_id as i32);
+        let regions = get_free_regions_from_process_id(settings.target_process_id as i32)
+            .ok_or_else(|| {
+                BufferAllocationError::new(*settings, "Failed to read the process memory map")
+            })?;
+
         for region in regions {
             if region.start_address > settings.max_address {
                 break;

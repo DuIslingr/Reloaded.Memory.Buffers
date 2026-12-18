@@ -1,3 +1,4 @@
+use crate::structs::errors::BufferAllocationError;
 use crate::utilities::{cached::get_sys_info, mathematics};
 use core::cmp::max;
 
@@ -62,27 +63,46 @@ impl BufferAllocatorSettings {
     /// # Returns
     ///
     /// * `BufferAllocatorSettings` - Settings that would satisfy this search.
+    ///
+    /// # Remarks
+    ///
+    /// Sizes that do not fit in a `u32` are capped at `u32::MAX`, which no allocation can satisfy,
+    /// so the request fails instead of returning a smaller buffer than asked for.
     pub fn from_proximity(proximity: usize, target: usize, size: usize) -> Self {
         Self {
             max_address: mathematics::add_with_overflow_cap(target, proximity),
             min_address: mathematics::subtract_with_underflow_cap(target, proximity),
-            size: size as u32,
+            size: u32::try_from(size).unwrap_or(u32::MAX),
             ..Self::new()
         }
     }
 
     /// Sanitizes the input values.
-    pub fn sanitize(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the size, rounded up to the allocation granularity, does not fit in a `u32`.
+    pub fn sanitize(&mut self) -> Result<(), BufferAllocationError> {
         // On Windows, VirtualAlloc treats 0 as 'any address', we might aswell avoid this out the gate.
         let sys_info = get_sys_info();
         if cfg!(windows) && (self.min_address < sys_info.allocation_granularity as usize) {
             self.min_address = sys_info.allocation_granularity as usize;
         }
 
-        self.size = max(self.size, 1);
-        self.size =
-            mathematics::round_up(self.size as usize, sys_info.allocation_granularity as usize)
-                as u32;
+        let size = max(self.size, 1) as usize;
+        let rounded = mathematics::checked_round_up(size, sys_info.allocation_granularity as usize)
+            .and_then(|x| u32::try_from(x).ok());
+
+        match rounded {
+            Some(rounded) => {
+                self.size = rounded;
+                Ok(())
+            }
+            None => Err(BufferAllocationError::new(
+                *self,
+                "Size is too large: it does not fit in 32 bits once rounded up to the allocation granularity",
+            )),
+        }
     }
 }
 
@@ -136,7 +156,7 @@ mod tests {
         settings.min_address = 0;
         settings.size = 1;
 
-        settings.sanitize();
+        settings.sanitize().unwrap();
 
         if cfg!(windows) {
             assert_eq!(
@@ -154,5 +174,21 @@ mod tests {
                 get_sys_info().allocation_granularity as usize
             ) as u32
         );
+    }
+
+    #[test]
+    fn sanitize_should_reject_sizes_that_overflow_when_rounded() {
+        let mut settings = BufferAllocatorSettings::new();
+        settings.size = u32::MAX;
+
+        assert!(settings.sanitize().is_err());
+        assert_eq!(settings.size, u32::MAX);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn from_proximity_should_not_truncate_large_sizes() {
+        let settings = BufferAllocatorSettings::from_proximity(1000, 2000, 0x1_0000_1000);
+        assert_eq!(settings.size, u32::MAX);
     }
 }
