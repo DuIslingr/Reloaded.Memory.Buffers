@@ -226,8 +226,10 @@ pub(crate) unsafe fn lock_state(fd: c_int) -> LockState {
 ///
 /// On Linux and Android this is field 22 (`starttime`, clock ticks since boot) of
 /// `/proc/self/stat`; on macOS it is `pbi_start_tvsec * 1000000 + pbi_start_tvusec` from
-/// `proc_pidinfo(PROC_PIDTBSDINFO)`. The C# library computes the same values. Returns `None`
-/// where the start time can't be read.
+/// `proc_pidinfo(PROC_PIDTBSDINFO)`, and on FreeBSD `ki_start` (seconds * 1000000 + microseconds)
+/// from `sysctl(KERN_PROC_PID)`. The C# library computes the same values on Linux and macOS.
+/// Returns `None` where the start time can't be read; the locator is then kept private to this
+/// library instance (see `LocatorHeaderFinder::locator_name`).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn process_start_time() -> Option<u64> {
     let mut buffer = [0u8; 2048];
@@ -302,7 +304,47 @@ pub fn process_start_time() -> Option<u64> {
         .checked_add(info.pbi_start_tvusec)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(target_os = "freebsd")]
+pub fn process_start_time() -> Option<u64> {
+    let mut info = MaybeUninit::<libc::kinfo_proc>::zeroed();
+    let mut size = core::mem::size_of::<libc::kinfo_proc>();
+    let name = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        unsafe { libc::getpid() },
+    ];
+    let result = unsafe {
+        libc::sysctl(
+            name.as_ptr(),
+            name.len() as c_uint,
+            info.as_mut_ptr() as *mut c_void,
+            &mut size,
+            core::ptr::null(),
+            0,
+        )
+    };
+
+    // The kernel's structure must be the one we read, or `ki_start` may be elsewhere.
+    let info = unsafe { info.assume_init() };
+    if result != 0
+        || size != core::mem::size_of::<libc::kinfo_proc>()
+        || info.ki_structsize as usize != size
+    {
+        return None;
+    }
+
+    (info.ki_start.tv_sec as u64)
+        .checked_mul(1_000_000)?
+        .checked_add(info.ki_start.tv_usec as u64)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
 pub fn process_start_time() -> Option<u64> {
     None
 }
@@ -724,6 +766,19 @@ mod tests {
             .parse::<u64>()
             .unwrap();
         assert_eq!(process_start_time(), Some(expected));
+    }
+
+    #[test]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd"
+    ))]
+    fn start_time_is_stable_within_the_process() {
+        let start_time = process_start_time().unwrap();
+        assert_ne!(start_time, 0);
+        assert_eq!(process_start_time(), Some(start_time));
     }
 
     #[test]

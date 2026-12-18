@@ -130,7 +130,7 @@ public unsafe class BufferLocatorTests
 
         // Arrange: a locator file with our PID that no library instance holds open (left by an earlier process),
         // pointing at garbage.
-        var path = Path.Combine(UnixMemoryMappedFile.BaseDir, LocatorHeaderFinder.GetLocatorName().TrimStart('/'));
+        var path = Path.Combine(UnixMemoryMappedFile.BaseDir, LocatorHeaderFinder.GetLocatorName()!.TrimStart('/'));
         using (var map = LocatorHeaderFinder.OpenOrCreateMemoryMappedFile())
         {
             ((LocatorHeader*)map.Data)->ThisAddress = (LocatorHeader*)0x1234;
@@ -180,6 +180,45 @@ public unsafe class BufferLocatorTests
         }
         finally
         {
+            File.Delete(stalePath);
+            LocatorHeaderFinder.Reset();
+        }
+    }
+
+    [Fact]
+    public void Find_ShouldKeepLocatorPrivate_WhenStartTimeIsUnavailable()
+    {
+        if (!Polyfills.IsLinux() && !Polyfills.IsMacOS())
+            return;
+
+        // An earlier process with our PID that couldn't read its start time either left its locator under the
+        // PID-only name, still locked by a child it forked, and pointing into the exited process.
+        using (LocatorHeaderFinder.OpenOrCreateMemoryMappedFile()) { } // Creates the directory.
+        var pid = Polyfills.GetProcessId();
+        var stalePath = Path.Combine(UnixMemoryMappedFile.BaseDir, $"Reloaded.Memory.Buffers.MemoryBuffer, PID {pid}");
+        var contents = new byte[Cached.GetAllocationGranularity()];
+        BitConverter.GetBytes((ulong)0x1234).CopyTo(contents, 0);
+        File.WriteAllBytes(stalePath, contents);
+        var getProcessStartTime = LocatorHeaderFinder.s_getProcessStartTime;
+        try
+        {
+            using var child = new FileStream(stalePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Posix.flock((int)child.SafeFileHandle.DangerousGetHandle(), Posix.LOCK_SH).Should().Be(0);
+
+            LocatorHeaderFinder.s_getProcessStartTime = () => null;
+            LocatorHeader* address = LocatorHeaderFinder.Find(out LocatorHeaderFinder.FindReason reason);
+
+            // A private locator: usable, not the stale one, and no shared locator file for us.
+            reason.Should().Be(LocatorHeaderFinder.FindReason.Created);
+            ((nuint)address).Should().NotBe((nuint)0x1234);
+            ((nuint)LocatorHeader.ReadThisAddress(address)).Should().Be((nuint)address);
+            Directory.EnumerateFiles(UnixMemoryMappedFile.BaseDir).Select(Path.GetFileName).Should()
+                .NotContain(x => x!.StartsWith($"Reloaded.Memory.Buffers.MemoryBuffer, PID {pid}, ", StringComparison.Ordinal));
+            BitConverter.ToUInt64(File.ReadAllBytes(stalePath), 0).Should().Be(0x1234UL);
+        }
+        finally
+        {
+            LocatorHeaderFinder.s_getProcessStartTime = getProcessStartTime;
             File.Delete(stalePath);
             LocatorHeaderFinder.Reset();
         }
@@ -260,12 +299,63 @@ public unsafe class BufferLocatorTests
         {
             Directory.Delete(userDir, true);
         }
+    }
 
-        static int GetPermissions(string path)
+    private static int GetPermissions(string path)
+    {
+        var status = stackalloc byte[256];
+        Posix.SystemNativeLStat(path, status).Should().Be(0);
+        return *(int*)(status + 4) & 0x1FF;
+    }
+
+    [Fact]
+    public void EnsurePrivateDirectory_ShouldRefuseDirectoryWhoseModeIsUnavailable()
+    {
+        if (Polyfills.IsWindows())
+            return;
+
+        // A directory of our own, laid out like BaseDir, so the real one is not disturbed.
+        var userDir = Path.Combine(Path.GetTempPath(), $".reloaded-dir-mode-test-{Guid.NewGuid():N}");
+        var baseDir = Path.Combine(userDir, "memory.buffers");
+        try
         {
-            var status = stackalloc byte[256];
-            Posix.SystemNativeLStat(path, status).Should().Be(0);
-            return *(int*)(status + 4) & 0x1FF;
+            UnixMemoryMappedFile.EnsurePrivateDirectory(baseDir);
+            Posix.chmod(userDir, 0x1ED).Should().Be(0); // 0755
+
+            // As on runtimes older than .NET 7 without stat: refused, and its mode left as it is.
+            UnixMemoryMappedFile.s_directoryModeUnavailableForTest = true;
+            Action ensure = () => UnixMemoryMappedFile.EnsurePrivateDirectory(baseDir);
+            ensure.Should().Throw<UnixMemoryMappedFile.DirectoryModeUnavailableException>();
+            GetPermissions(userDir).Should().Be(0x1ED);
+        }
+        finally
+        {
+            UnixMemoryMappedFile.s_directoryModeUnavailableForTest = false;
+            Directory.Delete(userDir, true);
+        }
+    }
+
+    [Fact]
+    public void Find_ShouldKeepLocatorPrivate_WhenDirectoryModeIsUnavailable()
+    {
+        if (!Polyfills.IsLinux() && !Polyfills.IsMacOS())
+            return;
+
+        using (LocatorHeaderFinder.OpenOrCreateMemoryMappedFile()) { } // Creates the directory.
+        try
+        {
+            UnixMemoryMappedFile.s_directoryModeUnavailableForTest = true;
+            LocatorHeader* address = LocatorHeaderFinder.Find(out LocatorHeaderFinder.FindReason reason);
+
+            // A private locator: usable, and no shared locator file for us.
+            reason.Should().Be(LocatorHeaderFinder.FindReason.Created);
+            ((nuint)LocatorHeader.ReadThisAddress(address)).Should().Be((nuint)address);
+            File.Exists(Path.Combine(UnixMemoryMappedFile.BaseDir, LocatorHeaderFinder.GetLocatorName()!.TrimStart('/'))).Should().BeFalse();
+        }
+        finally
+        {
+            UnixMemoryMappedFile.s_directoryModeUnavailableForTest = false;
+            LocatorHeaderFinder.Reset();
         }
     }
 

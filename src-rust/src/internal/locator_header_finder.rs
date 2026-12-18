@@ -37,6 +37,13 @@ static mut MMF: Option<Box<dyn MemoryMappedFile>> = None;
 
 static GLOBAL_LOCK: Mutex<()> = Mutex::new(());
 
+/// Makes [`LocatorHeaderFinder::locator_name`] act as if the process start time could not be read.
+#[cfg(test)]
+#[cfg(unix)]
+#[cfg(not(any(target_os = "android", feature = "all_private")))]
+static NO_START_TIME_FOR_TEST: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 /// How long to wait for another library instance to finish initialising a locator it created,
 /// in sleeps of about a millisecond (after a few plain yields).
 #[cfg(not(feature = "all_private"))]
@@ -79,12 +86,15 @@ impl LocatorHeaderFinder {
 
     /// Name of this process's locator.
     ///
-    /// On Linux and macOS the name also holds the process start time (see
+    /// On Unix the name also holds the process start time (see
     /// [`process_start_time`](crate::internal::memory_mapped_file_unix::process_start_time)), so
     /// a locator left by an earlier process with the same PID is never opened, even while a child
     /// it forked keeps that locator's file locked. The C# library builds the same name.
+    ///
+    /// Returns `None` on Unix where the start time can't be read: a name with only the PID could
+    /// belong to such an earlier process, so no shared locator is used then.
     #[cfg(not(feature = "all_private"))]
-    pub(crate) fn locator_name() -> String {
+    pub(crate) fn locator_name() -> Option<String> {
         // no_std
         // Older Rust releases opened the original Windows name and laid out locator items
         // differently, so Windows uses a new name to keep them away from this layout. (The per-user
@@ -97,29 +107,37 @@ impl LocatorHeaderFinder {
         name.push_str(buffer.format(get_sys_info().this_process_id));
 
         #[cfg(unix)]
-        if let Some(start_time) = crate::internal::memory_mapped_file_unix::process_start_time() {
+        {
+            #[cfg(test)]
+            #[cfg(not(target_os = "android"))]
+            if NO_START_TIME_FOR_TEST.load(Ordering::Relaxed) {
+                return None;
+            }
+
+            let start_time = crate::internal::memory_mapped_file_unix::process_start_time()?;
             name.push_str(", Start ");
             name.push_str(buffer.format(start_time));
         }
 
-        name
+        Some(name)
     }
 
     #[cfg_attr(feature = "size_opt", optimize(size))]
     #[cfg(not(feature = "all_private"))]
-    fn open_or_create_memory_mapped_file() -> Result<Box<dyn MemoryMappedFile>, &'static str> {
-        let name = Self::locator_name();
+    fn open_or_create_memory_mapped_file(
+        name: &str,
+    ) -> Result<Box<dyn MemoryMappedFile>, &'static str> {
         let sys_info = get_sys_info();
 
         #[cfg(target_os = "windows")]
         return Ok(Box::new(WindowsMemoryMappedFile::new(
-            &name,
+            name,
             sys_info.allocation_granularity as usize,
         )?));
 
         #[cfg(unix)]
         return Ok(Box::new(UnixMemoryMappedFile::new(
-            &name,
+            name,
             sys_info.allocation_granularity as usize,
         )?));
     }
@@ -237,7 +255,16 @@ impl LocatorHeaderFinder {
 
 #[cfg(not(feature = "all_private"))]
 unsafe fn init_locatorheader_standard() -> Result<*mut LocatorHeader, &'static str> {
-    let mmf = LocatorHeaderFinder::open_or_create_memory_mapped_file()?;
+    // Without a name that only this run of the process uses, keep the locator private to this
+    // library instance rather than risk opening one left behind by an earlier process.
+    let Some(name) = LocatorHeaderFinder::locator_name() else {
+        #[cfg(unix)]
+        return init_locatorheader_memorymappedfiles_unsupported();
+        #[cfg(not(unix))]
+        return Err("Failed to name the shared buffer locator.");
+    };
+
+    let mmf = LocatorHeaderFinder::open_or_create_memory_mapped_file(&name)?;
 
     // If the MMF previously existed, we need to read the real address from
     // the header, then close our mapping.
@@ -333,7 +360,9 @@ fn sleep_a_millisecond() {
     }
 }
 
-#[cfg(any(target_os = "android", feature = "all_private"))]
+/// Allocates a locator private to this library instance. Used where memory mapped files are not
+/// supported, and on Unix where the locator can't be given a name unique to this process run.
+#[cfg(any(unix, feature = "all_private"))]
 unsafe fn init_locatorheader_memorymappedfiles_unsupported(
 ) -> Result<*mut LocatorHeader, &'static str> {
     use crate::{internal::buffer_allocator::allocate, structs::params::BufferAllocatorSettings};
@@ -388,7 +417,8 @@ mod tests {
             LocatorHeaderFinder::reset();
 
             // Another library instance created and initialised the locator.
-            let map = LocatorHeaderFinder::open_or_create_memory_mapped_file().unwrap();
+            let name = LocatorHeaderFinder::locator_name().unwrap();
+            let map = LocatorHeaderFinder::open_or_create_memory_mapped_file(&name).unwrap();
             assert!(!map.already_existed());
             let header = map.data() as *mut LocatorHeader;
             (*header).initialize(map.length());
@@ -409,7 +439,8 @@ mod tests {
             LocatorHeaderFinder::reset();
 
             // Another library instance created the locator but has not initialised it yet.
-            let map = LocatorHeaderFinder::open_or_create_memory_mapped_file().unwrap();
+            let name = LocatorHeaderFinder::locator_name().unwrap();
+            let map = LocatorHeaderFinder::open_or_create_memory_mapped_file(&name).unwrap();
             let header = map.data() as usize;
             let length = map.length();
             let creator = std::thread::spawn(move || {
@@ -489,7 +520,7 @@ mod tests {
 
         // The name carries our start time, so an earlier process with our PID used another name.
         let start_time = process_start_time().unwrap();
-        let name = LocatorHeaderFinder::locator_name();
+        let name = LocatorHeaderFinder::locator_name().unwrap();
         assert!(name.ends_with(&format!(", Start {}", start_time)));
 
         // That process's locator, still locked by a child it forked before exiting, and pointing
@@ -511,6 +542,61 @@ mod tests {
         let address = unsafe { LocatorHeaderFinder::find().unwrap() };
         assert_eq!(LocatorHeaderFinder::last_find_reason(), FindReason::Created);
         assert_ne!(address as usize, 0x1234);
+
+        drop(child);
+        std::fs::remove_file(&stale_path).unwrap();
+        unsafe { LocatorHeaderFinder::reset() };
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[cfg(not(any(target_os = "android", feature = "all_private")))]
+    fn find_should_keep_the_locator_private_without_a_start_time() {
+        use crate::internal::memory_mapped_file_unix::base_dir;
+        use std::os::unix::io::AsRawFd;
+
+        let _guard = LocatorHeaderFinder::lock_for_test();
+        unsafe { LocatorHeaderFinder::reset() };
+        let pid = get_sys_info().this_process_id;
+
+        // An earlier process with our PID that couldn't read its start time either left its
+        // locator under the PID-only name, still locked by a child it forked, and pointing into
+        // the exited process.
+        unsafe { LocatorHeaderFinder::find().unwrap() }; // creates the directory
+        unsafe { LocatorHeaderFinder::reset() };
+        let stale_path = format!(
+            "{}/Reloaded.Memory.Buffers.MemoryBuffer, PID {}",
+            base_dir(),
+            pid
+        );
+        let mut contents = vec![0u8; get_sys_info().allocation_granularity as usize];
+        contents[..core::mem::size_of::<usize>()].copy_from_slice(&0x1234usize.to_ne_bytes());
+        std::fs::write(&stale_path, &contents).unwrap();
+        let child = std::fs::File::open(&stale_path).unwrap();
+        assert_eq!(unsafe { libc::flock(child.as_raw_fd(), libc::LOCK_SH) }, 0);
+
+        super::NO_START_TIME_FOR_TEST.store(true, Ordering::Relaxed);
+        let address = unsafe { LocatorHeaderFinder::find() };
+        super::NO_START_TIME_FOR_TEST.store(false, Ordering::Relaxed);
+        let address = address.unwrap();
+
+        // A private locator: usable, not the stale one, and no shared locator file for us.
+        assert_eq!(LocatorHeaderFinder::last_find_reason(), FindReason::Created);
+        assert_ne!(address as usize, 0x1234);
+        assert_eq!(
+            unsafe { (*address).this_address.load(Ordering::Acquire) },
+            address
+        );
+        let own_prefix = format!("Reloaded.Memory.Buffers.MemoryBuffer, PID {}, ", pid);
+        assert!(!std::fs::read_dir(base_dir()).unwrap().any(|x| x
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&own_prefix)));
+        assert_eq!(
+            std::fs::read(&stale_path).unwrap()[..core::mem::size_of::<usize>()],
+            0x1234usize.to_ne_bytes()
+        );
 
         drop(child);
         std::fs::remove_file(&stale_path).unwrap();

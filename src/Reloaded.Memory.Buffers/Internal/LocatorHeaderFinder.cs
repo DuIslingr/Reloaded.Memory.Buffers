@@ -3,6 +3,7 @@ using System.Globalization;
 using Reloaded.Memory.Buffers.Exceptions;
 using Reloaded.Memory.Buffers.Native;
 using Reloaded.Memory.Buffers.Structs.Internal;
+using Reloaded.Memory.Buffers.Structs.Params;
 using Reloaded.Memory.Buffers.Utilities;
 
 namespace Reloaded.Memory.Buffers.Internal;
@@ -17,6 +18,11 @@ internal static unsafe partial class LocatorHeaderFinder
     private static IMemoryMappedFile? s_mmf;
     private static object _lock = new();
     private const int InitialisationTimeoutMs = 5000;
+
+    /// <summary>
+    ///     Reads the process start time for <see cref="GetLocatorName" />. Replaced only by tests.
+    /// </summary>
+    internal static Func<ulong?> s_getProcessStartTime = GetProcessStartTime;
 
     /// <summary>
     ///     Retrieves the address of the first locator.
@@ -50,11 +56,22 @@ internal static unsafe partial class LocatorHeaderFinder
                 return cached;
             }
 
-            IMemoryMappedFile mmf = OpenOrCreateMemoryMappedFile();
+            // Without a name that only this run of the process uses, keep the locator private to this library
+            // instance rather than risk opening one left behind by an earlier process. Likewise where the
+            // locator directory can't be checked.
+            var name = GetLocatorName();
+            var mmf = name == null ? null : TryOpenOrCreateMemoryMappedFile(name);
+            LocatorHeader* header;
+            if (mmf == null)
+            {
+                header = AllocatePrivateLocator();
+                reason = FindReason.Created;
+                Volatile.Write(ref s_locatorHeaderAddress, (nint)header);
+                return header;
+            }
 
             // If the MMF previously existed, we need to read the real address from the header, then close
             // our mapping.
-            LocatorHeader* header;
             if (mmf.AlreadyExisted)
             {
                 try { header = WaitForInitialisedHeader((LocatorHeader*)mmf.Data); }
@@ -104,10 +121,48 @@ internal static unsafe partial class LocatorHeaderFinder
         }
     }
 
-    internal static IMemoryMappedFile OpenOrCreateMemoryMappedFile()
+    /// <summary>
+    ///     Allocates a locator private to this library instance, not shared through a memory mapped file.
+    /// </summary>
+    /// <returns>Address of the new, initialised locator.</returns>
+    /// <exception cref="MemoryBufferAllocationException">The memory could not be allocated.</exception>
+    private static LocatorHeader* AllocatePrivateLocator()
     {
-        var name = GetLocatorName();
+        // Same allocator as the buffers: the space after the header is registered as buffers.
+        var item = BufferAllocator.Allocate(new BufferAllocatorSettings()
+        {
+            MinAddress = 0,
+            MaxAddress = Cached.GetMaxAddress(),
+            Size = (uint)Cached.GetAllocationGranularity()
+        });
 
+        var header = (LocatorHeader*)item.BaseAddress;
+        header->Initialize((int)item.Size);
+        return header;
+    }
+
+    /// <summary>
+    ///     Opens or creates the memory mapped file holding this process's locator, or returns null where the locator
+    ///     directory's mode can't be read (see <see cref="UnixMemoryMappedFile.EnsurePrivateDirectory" />).
+    /// </summary>
+    /// <param name="name">Name of the locator, from <see cref="GetLocatorName" />.</param>
+    private static IMemoryMappedFile? TryOpenOrCreateMemoryMappedFile(string name)
+    {
+#pragma warning disable CA1416 // Only thrown on Linux and macOS.
+        try { return OpenOrCreateMemoryMappedFile(name); }
+        catch (UnixMemoryMappedFile.DirectoryModeUnavailableException) { return null; }
+#pragma warning restore CA1416
+    }
+
+    /// <summary>
+    ///     Opens or creates the memory mapped file holding this process's locator.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The locator can't be named; see <see cref="GetLocatorName" />.</exception>
+    internal static IMemoryMappedFile OpenOrCreateMemoryMappedFile()
+        => OpenOrCreateMemoryMappedFile(GetLocatorName() ?? throw new InvalidOperationException("The process start time can't be read, so the locator can't be shared."));
+
+    private static IMemoryMappedFile OpenOrCreateMemoryMappedFile(string name)
+    {
 #pragma warning disable CA1416
         if (Polyfills.IsWindows())
             return new WindowsMemoryMappedFile(name, Cached.GetAllocationGranularity());
@@ -128,7 +183,11 @@ internal static unsafe partial class LocatorHeaderFinder
     ///     so a locator left by an earlier process with the same PID is never opened, even while a child it forked
     ///     keeps that locator's file locked. The Rust library builds the same name.
     /// </remarks>
-    internal static string GetLocatorName()
+    /// <returns>
+    ///     The name, or null on Linux and macOS where the start time can't be read: a name with only the PID could
+    ///     belong to such an earlier process, so no shared locator is used then.
+    /// </returns>
+    internal static string? GetLocatorName()
     {
         // Older Rust releases opened the original Windows name and laid out locator items differently, so
         // Windows uses a new name to keep them away from this layout. (The per-user directory does the same
@@ -136,9 +195,12 @@ internal static unsafe partial class LocatorHeaderFinder
         if (Polyfills.IsWindows())
             return "/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID " + Polyfills.GetProcessId().ToString(CultureInfo.InvariantCulture);
 
-        var name = "/Reloaded.Memory.Buffers.MemoryBuffer, PID " + Polyfills.GetProcessId().ToString(CultureInfo.InvariantCulture);
-        var startTime = GetProcessStartTime();
-        return startTime == null ? name : name + ", Start " + startTime.Value.ToString(CultureInfo.InvariantCulture);
+        var startTime = s_getProcessStartTime();
+        if (startTime == null)
+            return null;
+
+        return "/Reloaded.Memory.Buffers.MemoryBuffer, PID " + Polyfills.GetProcessId().ToString(CultureInfo.InvariantCulture)
+               + ", Start " + startTime.Value.ToString(CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -149,7 +211,7 @@ internal static unsafe partial class LocatorHeaderFinder
     /// <returns>
     ///     On Linux, field 22 (starttime, clock ticks since boot) of /proc/self/stat; on macOS,
     ///     pbi_start_tvsec * 1000000 + pbi_start_tvusec from proc_pidinfo(PROC_PIDTBSDINFO). The Rust library
-    ///     computes the same values. Null where the start time can't be read.
+    ///     computes the same values. Null where the start time can't be read; the locator is then kept private.
     /// </returns>
     internal static ulong? GetProcessStartTime()
     {
@@ -172,7 +234,7 @@ internal static unsafe partial class LocatorHeaderFinder
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or OverflowException
                                       or DllNotFoundException or EntryPointNotFoundException)
         {
-            // Same as the Rust library: no start time in the name.
+            // Same as the Rust library: no start time, so no shared locator.
         }
 
         return null;

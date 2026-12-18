@@ -31,6 +31,12 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     /// </summary>
     public static readonly string BaseDir;
 
+    /// <summary>
+    ///     Makes <see cref="EnsurePrivateDirectory" /> act as if an existing directory's mode could not be read.
+    ///     Set only by tests.
+    /// </summary>
+    internal static bool s_directoryModeUnavailableForTest;
+
     static UnixMemoryMappedFile() => BaseDir = $"/tmp/.reloaded-{Posix.getuid().ToString()}/memory.buffers";
 
     public bool AlreadyExisted { get; }
@@ -289,9 +295,11 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     /// <exception cref="UnauthorizedAccessException">
     ///     The directory exists but is not owned by the current user, or other users can write to it.
     /// </exception>
+    /// <exception cref="DirectoryModeUnavailableException">The directory exists but its mode can't be read.</exception>
     /// <remarks>
     ///     An existing directory that other users can write to is refused rather than fixed: they may already have
-    ///     planted entries in it. Locator files are checked when they are opened.
+    ///     planted entries in it. So is one whose mode can't be read, as that can't be ruled out. Locator files are
+    ///     checked when they are opened.
     /// </remarks>
     internal static void EnsurePrivateDirectory(string baseDir)
     {
@@ -311,13 +319,26 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
         if (!IsOwnedDirectory(directory, out var mode))
             throw new UnauthorizedAccessException($"'{directory}' is not a directory owned by the current user; refusing to use it.");
 
-        // The mode is unknown only where the runtime has no stat; locator files are then checked with fchown.
-        if (mode is { } knownMode && (knownMode & GroupOrOtherWrite) != 0)
+        // The mode is unknown where the runtime has no stat and is older than .NET 7. Other users may then have been
+        // able to write to it, so it is refused, like a directory they can write to.
+        if (mode == null || s_directoryModeUnavailableForTest)
+            throw new DirectoryModeUnavailableException($"Can't read the permissions of '{directory}'; refusing to use it.");
+
+        if ((mode.Value & GroupOrOtherWrite) != 0)
             throw new UnauthorizedAccessException($"'{directory}' is writable by other users; refusing to use it.");
 
         // Fix up the mode in case it was created readable by others.
         if (Posix.chmod(directory, PrivateDirectoryMode) != 0)
             throw new UnauthorizedAccessException($"Failed to restrict permissions of '{directory}' (errno {Marshal.GetLastWin32Error()}).");
+    }
+
+    /// <summary>
+    ///     Thrown when an existing locator directory's mode can't be read, so it can't be checked for write access by
+    ///     other users. <see cref="Internal.LocatorHeaderFinder" /> then keeps its locator private.
+    /// </summary>
+    internal sealed class DirectoryModeUnavailableException : UnauthorizedAccessException
+    {
+        public DirectoryModeUnavailableException(string message) : base(message) { }
     }
 
     /// <summary>
