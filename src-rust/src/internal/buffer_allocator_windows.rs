@@ -150,21 +150,9 @@ fn get_max_windows_address(handle: HANDLE) -> usize {
         let mut system_info: SYSTEM_INFO = zeroed();
         GetSystemInfo(&mut system_info);
 
-        // 32-bit target: up to 4 GiB if it is large address aware, else 2 GiB. VirtualQueryEx
-        // rejects addresses above the target's highest application address, so asking about the
-        // first address above 2 GiB tells the two apart.
-        let mut info: MEMORY_BASIC_INFORMATION = zeroed();
-        let is_large_address_aware = VirtualQueryEx(
-            handle,
-            0x80000000usize as *const c_void,
-            &mut info,
-            size_of::<MEMORY_BASIC_INFORMATION>(),
-        ) != 0;
-        let mut max_address = if is_large_address_aware {
-            0xFFFEFFFF
-        } else {
-            0x7FFEFFFF
-        };
+        // 32-bit target: up to 4 GiB if it is large address aware. If it is not, the upper 2 GiB is
+        // outside its address space, so VirtualQueryEx never reports free memory there.
+        let mut max_address = 0xFFFEFFFF;
 
         // If target is not using WoW64 emulation layer, trust GetSystemInfo for max address.
         if is_wow64 == 0 && has_is_wow64 {

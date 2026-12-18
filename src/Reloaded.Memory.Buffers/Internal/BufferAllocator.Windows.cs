@@ -115,7 +115,7 @@ internal static partial class BufferAllocator
     ///     Calculates the max memory address for a given process.
     /// </summary>
     /// <param name="process">The process in question.</param>
-    internal static unsafe nuint GetMaxWindowsAddress(Process process)
+    internal static nuint GetMaxWindowsAddress(Process process)
     {
         if (Polyfills.GetProcessId() == process.Id)
         {
@@ -129,12 +129,9 @@ internal static partial class BufferAllocator
         bool hasIsWow64 = IsWow64Process(process.Handle, out var isWow64);
         GetSystemInfo(out SYSTEM_INFO systemInfo);
 
-        // 32-bit target: up to 4 GiB if it is large address aware, else 2 GiB. VirtualQueryEx rejects addresses
-        // above the target's highest application address, so asking about the first address above 2 GiB tells
-        // the two apart.
-        MEMORY_BASIC_INFORMATION info;
-        bool isLargeAddressAware = Kernel32.VirtualQueryEx(process.Handle, 0x80000000, &info, (nuint)sizeof(MEMORY_BASIC_INFORMATION)) != 0;
-        nuint maxAddress = isLargeAddressAware ? 0xFFFEFFFF : 0x7FFEFFFF;
+        // 32-bit target: up to 4 GiB if it is large address aware. If it is not, the upper 2 GiB is outside
+        // its address space, so VirtualQueryEx never reports free memory there and the scan cannot use it.
+        nuint maxAddress = 0xFFFEFFFF;
 
         // If target is not using WoW64 emulation layer, trust GetSystemInfo for max address.
         if (hasIsWow64 && !isWow64)

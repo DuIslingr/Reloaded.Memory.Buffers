@@ -46,8 +46,9 @@ public class BufferAllocatorTestsAllocationExternalProcess
 
         // Arrange
         using var target = new TemporaryProcess();
-        // The target's own limit: it need not be large address aware when the test process is.
-        var maxAddress = BufferAllocator.GetMaxWindowsAddress(target.Process);
+        // The 32-bit helper is not large address aware, so it ends at 2 GiB even when the test process does not.
+        // The allocator is given 4 GiB for any 32-bit target and skips the part outside its address space.
+        nuint maxAddress = Environment.Is64BitProcess ? Cached.GetMaxAddress() : 0x7FFEFFFF;
         var settings = new BufferAllocatorSettings()
         {
             MinAddress = maxAddress / 2,
