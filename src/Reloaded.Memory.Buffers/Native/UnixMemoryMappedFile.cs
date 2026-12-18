@@ -21,11 +21,13 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     private const int S_IFMT = 0xF000;
     private const int S_IFDIR = 0x4000;
     private const int S_IFREG = 0x8000;
+    private const int GroupOrOtherWrite = 0x12; // 0022
     private const int FileStatusSize = 256; // Larger than the runtime's FileStatus on any version.
 
     /// <summary>
     ///     Directory holding the per-process locator files. Private to the current user (mode 0700), so other
-    ///     users cannot plant or replace a locator that this process would then trust.
+    ///     users cannot plant or replace a locator that this process would then trust; an existing one that other
+    ///     users can write to is refused.
     /// </summary>
     public static readonly string BaseDir;
 
@@ -49,14 +51,15 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
         Length = length;
         _filePath = Path.Combine(BaseDir, name);
 
+        // The directory lock is held until the file is mapped, so if mapping fails, the file we created is
+        // removed (in Dispose) before any other instance can open it or replace it.
+        DirectoryLock? directoryLock = null;
         try
         {
             EnsurePrivateDirectory(BaseDir);
-            using (LockDirectory(BaseDir))
-            {
-                _stream = OpenOrCreate(_filePath, out var alreadyExisted);
-                AlreadyExisted = alreadyExisted;
-            }
+            directoryLock = LockDirectory(BaseDir);
+            _stream = OpenOrCreate(_filePath, out var alreadyExisted);
+            AlreadyExisted = alreadyExisted;
 
             // A creator that has not resized the file yet leaves it shorter than the mapping;
             // resizing to the same length is harmless for both.
@@ -80,6 +83,10 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
             // uninitialised for later lookups.
             Dispose();
             throw;
+        }
+        finally
+        {
+            directoryLock?.Dispose();
         }
     }
 
@@ -170,10 +177,19 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
                 continue;
             }
 
-            if (IsOwnedByUs(stream) && !IsAbandoned(GetDescriptor(stream)))
+            if (IsOwnedByUs(stream))
             {
-                alreadyExisted = true;
-                return stream;
+                switch (GetLockState(GetDescriptor(stream)))
+                {
+                    case LockState.InUse:
+                        alreadyExisted = true;
+                        return stream;
+                    case LockState.Unknown:
+                        // We can't tell whether its creator is still there; fail rather than trust its header.
+                        var error = Marshal.GetLastWin32Error();
+                        stream.Dispose();
+                        throw new IOException($"Failed to check whether '{filePath}' is in use (errno {error}).");
+                }
             }
 
             stream.Dispose();
@@ -211,18 +227,41 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     }
 
     /// <summary>
-    ///     Returns true if no other open descriptor holds a lock on the file, i.e. the library instance that
-    ///     created it has closed it or exited. Call with <see cref="LockDirectory" /> held.
+    ///     Checks whether another open descriptor holds a lock on the file. Call with <see cref="LockDirectory" />
+    ///     held.
     /// </summary>
     /// <param name="fd">Descriptor of the file, opened by the caller.</param>
-    internal static bool IsAbandoned(int fd)
+    /// <returns>
+    ///     <see cref="LockState.Abandoned" /> if nobody else holds a lock (the library instance that created it has
+    ///     closed it or exited), <see cref="LockState.InUse" /> if someone does, and <see cref="LockState.Unknown" />
+    ///     if the lock could not be checked (e.g. ENOLCK); errno is then left in the last P/Invoke error.
+    /// </returns>
+    internal static LockState GetLockState(int fd)
     {
-        // Errors other than "locked" (e.g. a file system without flock) keep the file.
-        return Posix.flock(fd, Posix.LOCK_EX | Posix.LOCK_NB) == 0;
+        while (Posix.flock(fd, Posix.LOCK_EX | Posix.LOCK_NB) != 0)
+        {
+            var error = Marshal.GetLastWin32Error();
+            if (error == Posix.EINTR)
+                continue;
+
+            return error == Posix.EWOULDBLOCK ? LockState.InUse : LockState.Unknown;
+        }
+
+        return LockState.Abandoned;
     }
 
     /// <summary>
-    ///     Opens <paramref name="path" /> read only, for <see cref="IsAbandoned" />. Returns -1 on failure.
+    ///     Whether a locator file's creator still holds it; see <see cref="GetLockState" />.
+    /// </summary>
+    internal enum LockState
+    {
+        Abandoned,
+        InUse,
+        Unknown
+    }
+
+    /// <summary>
+    ///     Opens <paramref name="path" /> read only, for <see cref="GetLockState" />. Returns -1 on failure.
     /// </summary>
     /// <param name="path">Full path of the file.</param>
     internal static int OpenForLockCheck(string path) => Posix.open(path, OpenCloseOnExec);
@@ -247,11 +286,15 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     /// </summary>
     /// <param name="baseDir">The locator directory; its parent is the per-user directory.</param>
     /// <exception cref="IOException">The directory could not be created.</exception>
-    /// <exception cref="UnauthorizedAccessException">The directory exists but is not owned by the current user.</exception>
-    private static void EnsurePrivateDirectory(string baseDir)
+    /// <exception cref="UnauthorizedAccessException">
+    ///     The directory exists but is not owned by the current user, or other users can write to it.
+    /// </exception>
+    /// <remarks>
+    ///     An existing directory that other users can write to is refused rather than fixed: they may already have
+    ///     planted entries in it. Locator files are checked when they are opened.
+    /// </remarks>
+    internal static void EnsurePrivateDirectory(string baseDir)
     {
-        // The locator directory is checked too: the per-user directory may have been writable by others
-        // before its mode was fixed. Locator files are checked when they are opened.
         EnsurePrivateDirectoryEntry(Path.GetDirectoryName(baseDir)!);
         EnsurePrivateDirectoryEntry(baseDir);
     }
@@ -265,10 +308,14 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
         if (error != EEXIST)
             throw new IOException($"Failed to create directory '{directory}' (errno {error}).");
 
-        if (!IsOwnedDirectory(directory))
+        if (!IsOwnedDirectory(directory, out var mode))
             throw new UnauthorizedAccessException($"'{directory}' is not a directory owned by the current user; refusing to use it.");
 
-        // Fix up the mode in case it was created with a looser one.
+        // The mode is unknown only where the runtime has no stat; locator files are then checked with fchown.
+        if (mode is { } knownMode && (knownMode & GroupOrOtherWrite) != 0)
+            throw new UnauthorizedAccessException($"'{directory}' is writable by other users; refusing to use it.");
+
+        // Fix up the mode in case it was created readable by others.
         if (Posix.chmod(directory, PrivateDirectoryMode) != 0)
             throw new UnauthorizedAccessException($"Failed to restrict permissions of '{directory}' (errno {Marshal.GetLastWin32Error()}).");
     }
@@ -277,8 +324,10 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     ///     True if <paramref name="path" /> is a directory (not a symlink to one) owned by the current user.
     /// </summary>
     /// <param name="path">Path of the directory.</param>
-    private static unsafe bool IsOwnedDirectory(string path)
+    /// <param name="mode">Receives the directory's mode, or null if it could not be read.</param>
+    private static unsafe bool IsOwnedDirectory(string path, out int? mode)
     {
+        mode = null;
         var uid = Posix.getuid();
         var status = stackalloc byte[FileStatusSize];
         try
@@ -286,6 +335,7 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
             if (Posix.SystemNativeLStat(path, status) != 0)
                 return false;
 
+            mode = GetMode(status);
             return (GetMode(status) & S_IFMT) == S_IFDIR && GetUid(status) == uid;
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
@@ -293,7 +343,13 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
             // Without stat, change the owner to ourselves: that only succeeds for the owner, and lchown does
             // not follow symlinks. Root may change any owner, so this proves nothing for root.
             var isSymlink = (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-            return uid != 0 && !isSymlink && Posix.lchown(path, uid, unchecked((uint)-1)) == 0;
+            if (uid == 0 || isSymlink || Posix.lchown(path, uid, unchecked((uint)-1)) != 0)
+                return false;
+
+#if NET7_0_OR_GREATER
+            mode = (int)File.GetUnixFileMode(path);
+#endif
+            return true;
         }
     }
 
@@ -304,17 +360,19 @@ internal class UnixMemoryMappedFile : IMemoryMappedFile
     private static unsafe bool IsOwnedByUs(FileStream stream)
     {
         var status = stackalloc byte[FileStatusSize];
+        var uid = Posix.getuid();
         try
         {
             if (Posix.SystemNativeFStat(stream.SafeFileHandle.DangerousGetHandle(), status) != 0)
                 return false;
 
-            return (GetMode(status) & S_IFMT) == S_IFREG && GetUid(status) == Posix.getuid();
+            return (GetMode(status) & S_IFMT) == S_IFREG && GetUid(status) == uid;
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
         {
-            // Only we can create entries in the directories checked above.
-            return true;
+            // Without fstat, change the owner to ourselves, as for the directories: that only succeeds for the
+            // owner. Not reached as root, whose directories are refused without stat.
+            return uid != 0 && Posix.fchown(GetDescriptor(stream), uid, unchecked((uint)-1)) == 0;
         }
     }
 

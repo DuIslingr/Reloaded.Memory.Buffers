@@ -63,7 +63,8 @@ internal static partial class LocatorHeaderFinder
 
             try
             {
-                if (UnixMemoryMappedFile.IsAbandoned(fd))
+                // A file whose lock can't be checked is kept.
+                if (UnixMemoryMappedFile.GetLockState(fd) == UnixMemoryMappedFile.LockState.Abandoned)
                     deleteFile(file);
             }
             finally

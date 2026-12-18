@@ -130,7 +130,7 @@ public unsafe class BufferLocatorTests
 
         // Arrange: a locator file with our PID that no library instance holds open (left by an earlier process),
         // pointing at garbage.
-        var path = Path.Combine(UnixMemoryMappedFile.BaseDir, $"Reloaded.Memory.Buffers.MemoryBuffer, PID {Polyfills.GetProcessId()}");
+        var path = Path.Combine(UnixMemoryMappedFile.BaseDir, LocatorHeaderFinder.GetLocatorName().TrimStart('/'));
         using (var map = LocatorHeaderFinder.OpenOrCreateMemoryMappedFile())
         {
             ((LocatorHeader*)map.Data)->ThisAddress = (LocatorHeader*)0x1234;
@@ -147,6 +147,126 @@ public unsafe class BufferLocatorTests
         ((nuint)address).Should().NotBe((nuint)0x1234);
         ((nuint)LocatorHeader.ReadThisAddress(address)).Should().Be((nuint)address);
         LocatorHeaderFinder.Reset();
+    }
+
+    [Fact]
+    public void Find_ShouldIgnoreLockedLocatorOfEarlierProcessWithOurPid()
+    {
+        if (!Polyfills.IsLinux() && !Polyfills.IsMacOS())
+            return;
+
+        // The name carries our start time, so an earlier process with our PID used another name.
+        var startTime = LocatorHeaderFinder.GetProcessStartTime();
+        startTime.Should().NotBeNull();
+        LocatorHeaderFinder.GetLocatorName().Should().EndWith($", Start {startTime}");
+
+        // That process's locator, still locked by a child it forked before exiting, and pointing into the
+        // exited process.
+        using (LocatorHeaderFinder.OpenOrCreateMemoryMappedFile()) { } // Creates the directory.
+        var stalePath = Path.Combine(UnixMemoryMappedFile.BaseDir,
+            $"Reloaded.Memory.Buffers.MemoryBuffer, PID {Polyfills.GetProcessId()}, Start {startTime - 1}");
+        var contents = new byte[Cached.GetAllocationGranularity()];
+        BitConverter.GetBytes((ulong)0x1234).CopyTo(contents, 0);
+        File.WriteAllBytes(stalePath, contents);
+        try
+        {
+            using var child = new FileStream(stalePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Posix.flock((int)child.SafeFileHandle.DangerousGetHandle(), Posix.LOCK_SH).Should().Be(0);
+
+            LocatorHeader* address = LocatorHeaderFinder.Find(out LocatorHeaderFinder.FindReason reason);
+
+            reason.Should().Be(LocatorHeaderFinder.FindReason.Created);
+            ((nuint)address).Should().NotBe((nuint)0x1234);
+        }
+        finally
+        {
+            File.Delete(stalePath);
+            LocatorHeaderFinder.Reset();
+        }
+    }
+
+    [Fact]
+    public void ParseStatStartTime_ShouldCountFieldsFromTheEndOfTheCommandName()
+    {
+        LocatorHeaderFinder.ParseStatStartTime("1234 (a) b (c) d) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 20 21\n")
+            .Should().Be(424242UL);
+        LocatorHeaderFinder.ParseStatStartTime("1234 (short) S 1 2").Should().BeNull();
+
+        if (!Polyfills.IsLinux())
+            return;
+
+        var stat = File.ReadAllText("/proc/self/stat");
+        var expected = ulong.Parse(stat.Substring(stat.LastIndexOf(')') + 2).Split(' ')[19]);
+        LocatorHeaderFinder.GetProcessStartTime().Should().Be(expected);
+    }
+
+    [Fact]
+    public void GetLockState_ShouldTellInUseFromAbandoned()
+    {
+        if (Polyfills.IsWindows())
+            return;
+
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var creator = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+            {
+                Posix.flock((int)creator.SafeFileHandle.DangerousGetHandle(), Posix.LOCK_SH).Should().Be(0);
+                using var check = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                UnixMemoryMappedFile.GetLockState((int)check.SafeFileHandle.DangerousGetHandle())
+                    .Should().Be(UnixMemoryMappedFile.LockState.InUse);
+            }
+
+            using var afterExit = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            UnixMemoryMappedFile.GetLockState((int)afterExit.SafeFileHandle.DangerousGetHandle())
+                .Should().Be(UnixMemoryMappedFile.LockState.Abandoned);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void EnsurePrivateDirectory_ShouldRefuseDirectoriesWritableByOthers()
+    {
+        if (Polyfills.IsWindows())
+            return;
+
+        // A directory of our own, laid out like BaseDir, so the real one is not disturbed.
+        var userDir = Path.Combine(Path.GetTempPath(), $".reloaded-dir-mode-test-{Guid.NewGuid():N}");
+        var baseDir = Path.Combine(userDir, "memory.buffers");
+        try
+        {
+            UnixMemoryMappedFile.EnsurePrivateDirectory(baseDir);
+            GetPermissions(userDir).Should().Be(0x1C0); // 0700
+
+            // Readable by others: tightened.
+            Posix.chmod(userDir, 0x1ED).Should().Be(0); // 0755
+            UnixMemoryMappedFile.EnsurePrivateDirectory(baseDir);
+            GetPermissions(userDir).Should().Be(0x1C0);
+
+            // Writable by group or others, either directory: refused and left as it is.
+            Posix.chmod(userDir, 0x1F8).Should().Be(0); // 0770
+            Action ensure = () => UnixMemoryMappedFile.EnsurePrivateDirectory(baseDir);
+            ensure.Should().Throw<UnauthorizedAccessException>();
+            GetPermissions(userDir).Should().Be(0x1F8);
+
+            Posix.chmod(userDir, 0x1C0).Should().Be(0);
+            Posix.chmod(baseDir, 0x1C3).Should().Be(0); // 0703
+            ensure.Should().Throw<UnauthorizedAccessException>();
+        }
+        finally
+        {
+            Directory.Delete(userDir, true);
+        }
+
+        static int GetPermissions(string path)
+        {
+            var status = stackalloc byte[256];
+            Posix.SystemNativeLStat(path, status).Should().Be(0);
+            return *(int*)(status + 4) & 0x1FF;
+        }
     }
 
     [Fact]

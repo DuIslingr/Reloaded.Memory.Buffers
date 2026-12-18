@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Reloaded.Memory.Buffers.Exceptions;
 using Reloaded.Memory.Buffers.Native;
 using Reloaded.Memory.Buffers.Structs.Internal;
@@ -105,11 +106,7 @@ internal static unsafe partial class LocatorHeaderFinder
 
     internal static IMemoryMappedFile OpenOrCreateMemoryMappedFile()
     {
-        // Older Rust releases opened the original Windows name and laid out locator items differently, so
-        // Windows uses a new name to keep them away from this layout. (The per-user directory does the same
-        // on Linux and macOS.)
-        var prefix = Polyfills.IsWindows() ? "/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID " : "/Reloaded.Memory.Buffers.MemoryBuffer, PID ";
-        var name = prefix + Polyfills.GetProcessId().ToString();
+        var name = GetLocatorName();
 
 #pragma warning disable CA1416
         if (Polyfills.IsWindows())
@@ -121,6 +118,82 @@ internal static unsafe partial class LocatorHeaderFinder
         ThrowHelpers.ThrowPlatformNotSupportedException();
         return null!;
 #pragma warning restore CA1416
+    }
+
+    /// <summary>
+    ///     Name of this process's locator.
+    /// </summary>
+    /// <remarks>
+    ///     On Linux and macOS the name also holds the process start time (see <see cref="GetProcessStartTime" />),
+    ///     so a locator left by an earlier process with the same PID is never opened, even while a child it forked
+    ///     keeps that locator's file locked. The Rust library builds the same name.
+    /// </remarks>
+    internal static string GetLocatorName()
+    {
+        // Older Rust releases opened the original Windows name and laid out locator items differently, so
+        // Windows uses a new name to keep them away from this layout. (The per-user directory does the same
+        // on Linux and macOS.)
+        if (Polyfills.IsWindows())
+            return "/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID " + Polyfills.GetProcessId().ToString(CultureInfo.InvariantCulture);
+
+        var name = "/Reloaded.Memory.Buffers.MemoryBuffer, PID " + Polyfills.GetProcessId().ToString(CultureInfo.InvariantCulture);
+        var startTime = GetProcessStartTime();
+        return startTime == null ? name : name + ", Start " + startTime.Value.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    ///     Identifies this run of the current process: the time it started, in the units the OS reports it in.
+    ///     Together with the PID, this tells a locator left behind by an earlier process with the same PID apart
+    ///     from ours.
+    /// </summary>
+    /// <returns>
+    ///     On Linux, field 22 (starttime, clock ticks since boot) of /proc/self/stat; on macOS,
+    ///     pbi_start_tvsec * 1000000 + pbi_start_tvusec from proc_pidinfo(PROC_PIDTBSDINFO). The Rust library
+    ///     computes the same values. Null where the start time can't be read.
+    /// </returns>
+    internal static ulong? GetProcessStartTime()
+    {
+        try
+        {
+            if (Polyfills.IsLinux())
+                return ParseStatStartTime(File.ReadAllText("/proc/self/stat"));
+
+            if (Polyfills.IsMacOS())
+            {
+                var info = stackalloc byte[Posix.ProcBsdInfoSize];
+                if (Posix.proc_pidinfo(Polyfills.GetProcessId(), Posix.PROC_PIDTBSDINFO, 0, info, Posix.ProcBsdInfoSize) != Posix.ProcBsdInfoSize)
+                    return null;
+
+                var seconds = *(ulong*)(info + Posix.ProcBsdInfoStartSecondsOffset);
+                var microseconds = *(ulong*)(info + Posix.ProcBsdInfoStartSecondsOffset + 8);
+                return checked(seconds * 1000000 + microseconds);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OverflowException
+                                      or DllNotFoundException or EntryPointNotFoundException)
+        {
+            // Same as the Rust library: no start time in the name.
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Reads field 22 (starttime) of a /proc/[pid]/stat line. The command name (field 2) is in parentheses and
+    ///     may itself contain spaces and parentheses, so fields are counted from the last ')'.
+    /// </summary>
+    /// <param name="stat">Contents of the stat file.</param>
+    internal static ulong? ParseStatStartTime(string stat)
+    {
+        var afterName = stat.LastIndexOf(')');
+        if (afterName < 0)
+            return null;
+
+        var fields = stat.Substring(afterName + 1).Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        if (fields.Length < 20) // Field 3 (state) is the first after the name.
+            return null;
+
+        return ulong.TryParse(fields[19], NumberStyles.None, CultureInfo.InvariantCulture, out var value) ? value : null;
     }
 
     /// <summary>

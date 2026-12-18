@@ -16,7 +16,9 @@ use {
 #[cfg(not(feature = "all_private"))]
 use {
     super::memory_mapped_file_unix::base_dir,
-    crate::internal::memory_mapped_file_unix::{is_abandoned, DirectoryLock, UnixMemoryMappedFile},
+    crate::internal::memory_mapped_file_unix::{
+        lock_state, DirectoryLock, LockState, UnixMemoryMappedFile,
+    },
 };
 
 #[cfg(target_os = "windows")]
@@ -75,9 +77,14 @@ impl LocatorHeaderFinder {
         return init_locatorheader_standard(); // OSes with unsupported Memory Mapped Files
     }
 
-    #[cfg_attr(feature = "size_opt", optimize(size))]
+    /// Name of this process's locator.
+    ///
+    /// On Linux and macOS the name also holds the process start time (see
+    /// [`process_start_time`](crate::internal::memory_mapped_file_unix::process_start_time)), so
+    /// a locator left by an earlier process with the same PID is never opened, even while a child
+    /// it forked keeps that locator's file locked. The C# library builds the same name.
     #[cfg(not(feature = "all_private"))]
-    fn open_or_create_memory_mapped_file() -> Result<Box<dyn MemoryMappedFile>, &'static str> {
+    pub(crate) fn locator_name() -> String {
         // no_std
         // Older Rust releases opened the original Windows name and laid out locator items
         // differently, so Windows uses a new name to keep them away from this layout. (The per-user
@@ -86,9 +93,23 @@ impl LocatorHeaderFinder {
         let mut name = String::from("/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID ");
         #[cfg(not(target_os = "windows"))]
         let mut name = String::from("/Reloaded.Memory.Buffers.MemoryBuffer, PID ");
-        let sys_info = get_sys_info();
         let mut buffer = itoa::Buffer::new();
-        name.push_str(buffer.format(sys_info.this_process_id));
+        name.push_str(buffer.format(get_sys_info().this_process_id));
+
+        #[cfg(unix)]
+        if let Some(start_time) = crate::internal::memory_mapped_file_unix::process_start_time() {
+            name.push_str(", Start ");
+            name.push_str(buffer.format(start_time));
+        }
+
+        name
+    }
+
+    #[cfg_attr(feature = "size_opt", optimize(size))]
+    #[cfg(not(feature = "all_private"))]
+    fn open_or_create_memory_mapped_file() -> Result<Box<dyn MemoryMappedFile>, &'static str> {
+        let name = Self::locator_name();
+        let sys_info = get_sys_info();
 
         #[cfg(target_os = "windows")]
         return Ok(Box::new(WindowsMemoryMappedFile::new(
@@ -201,7 +222,8 @@ impl LocatorHeaderFinder {
 
                 // Every creator keeps a lock on its file until it removes it, so an unlocked file
                 // belongs to a process that has exited, even if its PID has been reused since.
-                if is_abandoned(fd) {
+                // A file whose lock can't be checked is kept.
+                if lock_state(fd) == LockState::Abandoned {
                     libc::unlink(c_path.as_ptr());
                 }
 
@@ -453,6 +475,46 @@ mod tests {
             .collect();
         let addresses: Vec<_> = threads.into_iter().map(|x| x.join().unwrap()).collect();
         assert!(addresses.iter().all(|&x| x == addresses[0]));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(not(feature = "all_private"))]
+    fn find_should_ignore_a_locked_locator_from_an_earlier_process_with_our_pid() {
+        use crate::internal::memory_mapped_file_unix::{base_dir, process_start_time};
+        use std::os::unix::io::AsRawFd;
+
+        let _guard = LocatorHeaderFinder::lock_for_test();
+        unsafe { LocatorHeaderFinder::reset() };
+
+        // The name carries our start time, so an earlier process with our PID used another name.
+        let start_time = process_start_time().unwrap();
+        let name = LocatorHeaderFinder::locator_name();
+        assert!(name.ends_with(&format!(", Start {}", start_time)));
+
+        // That process's locator, still locked by a child it forked before exiting, and pointing
+        // into the exited process.
+        unsafe { LocatorHeaderFinder::find().unwrap() }; // creates the directory
+        unsafe { LocatorHeaderFinder::reset() };
+        let stale_path = format!(
+            "{}/Reloaded.Memory.Buffers.MemoryBuffer, PID {}, Start {}",
+            base_dir(),
+            get_sys_info().this_process_id,
+            start_time.wrapping_sub(1)
+        );
+        let mut contents = vec![0u8; get_sys_info().allocation_granularity as usize];
+        contents[..core::mem::size_of::<usize>()].copy_from_slice(&0x1234usize.to_ne_bytes());
+        std::fs::write(&stale_path, &contents).unwrap();
+        let child = std::fs::File::open(&stale_path).unwrap();
+        assert_eq!(unsafe { libc::flock(child.as_raw_fd(), libc::LOCK_SH) }, 0);
+
+        let address = unsafe { LocatorHeaderFinder::find().unwrap() };
+        assert_eq!(LocatorHeaderFinder::last_find_reason(), FindReason::Created);
+        assert_ne!(address as usize, 0x1234);
+
+        drop(child);
+        std::fs::remove_file(&stale_path).unwrap();
+        unsafe { LocatorHeaderFinder::reset() };
     }
 
     #[test]

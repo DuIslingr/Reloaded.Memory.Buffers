@@ -88,18 +88,19 @@ Size: `16/20 bytes`
 !!! info "The locator structure is always located at the end of the buffer."
 
 Locators are allocated using `Memory Mapped Files`, with predefined name.  
-This name is: `/Reloaded.Memory.Buffers.MemoryBuffer, PID {processId}`.  
+This name is: `/Reloaded.Memory.Buffers.MemoryBuffer, PID {processId}, Start {startTime}` on Linux & OSX, where `{startTime}` identifies this run of the process: on Linux, field 22 (`starttime`, clock ticks since boot) of `/proc/self/stat`, counting fields from the last `)` because the command name may contain spaces; on OSX, `pbi_start_tvsec * 1000000 + pbi_start_tvusec` from `proc_pidinfo(getpid(), PROC_PIDTBSDINFO, ...)`. Both are decimal. Where the start time can't be read, `, Start {startTime}` is left out. With the start time in the name, a locator left by an earlier process with the same PID is never opened, even while a child that process forked keeps the locator's file (and its lock, see below) open.  
 On Windows it is `/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID {processId}`: older Rust releases used the original name with a different [item](#item) layout, so the name was changed to keep them from opening locators in the current layout. (On Linux & OSX, the per-user directory below keeps older releases apart.)  
 
 !!! note "The name starts with a backslash because this is required by some OSes based off of POSIX."
 
 Code below shows basic use of `Memory Mapped Files`:  
 
-=== "C# (Cross Platform)"
+=== "C# (Windows)"
     
     ```csharp
     // Create or open the memory-mapped file
-    var name = $"/Reloaded.Memory.Buffers.MemoryBuffer, PID {System.Environment.ProcessId}";
+    // (Named mappings like this only work on Windows; Linux & OSX use a file, see below.)
+    var name = $"/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID {System.Environment.ProcessId}";
     
     MemoryMappedFile mmf;
     bool previouslyExisted = true;
@@ -129,7 +130,7 @@ Code below shows basic use of `Memory Mapped Files`:
     bool previouslyExisted = true;
     int pid = GetCurrentProcessId(); // Get current process ID
     char bufferName[256];
-    sprintf_s(bufferName, sizeof(bufferName), "/Reloaded.Memory.Buffers.MemoryBuffer, PID %d", pid);
+    sprintf_s(bufferName, sizeof(bufferName), "/Reloaded.Memory.Buffers.MemoryBuffer.v2, PID %d", pid);
 
     // Open Memory Mapped File
     HANDLE hMapFile = OpenFileMappingA(
@@ -173,7 +174,8 @@ Code below shows basic use of `Memory Mapped Files`:
     // BaseDir = `/tmp/.reloaded-<uid>/memory.buffers` (parent directory created with mode 0700)
     previouslyExisted = true;
     int pid = getpid(); // Get current process ID
-    std::string name = "/Reloaded.Memory.Buffers.MemoryBuffer, PID " + std::to_string(pid);
+    std::string name = "/Reloaded.Memory.Buffers.MemoryBuffer, PID " + std::to_string(pid)
+                     + ", Start " + std::to_string(startTime); // startTime: see the name above
     std::string filePath = BaseDir + "/" + name;
     std::filesystem::create_directories(std::filesystem::path(filePath).parent_path());
     previouslyExisted = std::filesystem::exists(filePath);
@@ -197,7 +199,7 @@ Code below shows basic use of `Memory Mapped Files`:
 
 !!! tip "Register the remainder of that (usually 64K) buffer after header as first [Items](#item) in the locator."
 
-!!! tip "On Linux & OSX we bind to real files; we use directory `/tmp/.reloaded-<uid>/memory.buffers` for this (`<uid>` is the numeric user id; the `.reloaded-<uid>` and `memory.buffers` directories must be mode 0700, owned by that user and not symlinks, and an existing locator file must be a regular file owned by that user, so other users cannot plant locators), because on OSX there is no way to query open files to prevent memory leaks after crashes; and on Linux; some kernels don't allow executable shared memory objects."
+!!! tip "On Linux & OSX we bind to real files; we use directory `/tmp/.reloaded-<uid>/memory.buffers` for this (`<uid>` is the numeric user id; the `.reloaded-<uid>` and `memory.buffers` directories must be mode 0700, owned by that user and not symlinks, and an existing locator file must be a regular file owned by that user, so other users cannot plant locators; an existing directory that is writable by group or others is refused rather than fixed, as entries may already have been planted in it), because on OSX there is no way to query open files to prevent memory leaks after crashes; and on Linux; some kernels don't allow executable shared memory objects."
 
 For the users implementing from other languages, here are the raw OS APIs for reference:  
 
@@ -208,7 +210,7 @@ For the users implementing from other languages, here are the raw OS APIs for re
 
 !!! note "Exactly one library instance must create the locator: on Windows, call `CreateFileMapping` and treat `GetLastError() == ERROR_ALREADY_EXISTS` as 'previously existed'; on Linux & OSX, create the file with `O_CREAT | O_EXCL` and open it normally if that fails with `EEXIST`."
 
-!!! note "On Linux & OSX, the creator takes a shared `flock` on its locator file right after creating it, and holds it for as long as it keeps the file open (i.e. for the life of the process). A file on which `flock(LOCK_EX | LOCK_NB)` succeeds therefore has no live creator: it was left behind by an earlier process (possibly with the same PID), so delete it and create it again. Creating, checking, and deleting locator files (including [cleanup](#cleaning-up)) are done while holding an exclusive `flock` on the `memory.buffers` directory, so library instances in the same process cannot interleave these steps. The creator maps the file read/write/execute; if that is refused (e.g. `/tmp` mounted `noexec`), it maps it read/write and registers no items after the header."
+!!! note "On Linux & OSX, the creator takes a shared `flock` on its locator file right after creating it, and holds it for as long as it keeps the file open (i.e. for the life of the process). A file on which `flock(LOCK_EX | LOCK_NB)` succeeds therefore has no live creator: it was left behind by an earlier process, so delete it and create it again. If it fails with `EWOULDBLOCK`, the creator is alive; any other error means the lock can't be checked, so fail rather than use the file (and leave it alone during cleanup). Creating, checking, and deleting locator files (including [cleanup](#cleaning-up)) are done while holding an exclusive `flock` on the `memory.buffers` directory, so library instances in the same process cannot interleave these steps. A creator that fails to map the file deletes it before releasing the directory lock and its file lock. The creator maps the file read/write/execute; if that is refused (e.g. `/tmp` mounted `noexec`), it maps it read/write and registers no items after the header."
 
 !!! note "The creator writes [This Header Address](#this-header-address) last, after the rest of the header and items. An instance that opens an existing locator waits until that field is non-zero before reading it."
 
@@ -336,7 +338,7 @@ In the reference library, the following code is ran upon successful opening of e
             try
             {
                 // Nobody holds a lock on it, so its creator is gone.
-                if (UnixMemoryMappedFile.IsAbandoned(fd)) // flock(LOCK_EX | LOCK_NB) == 0
+                if (UnixMemoryMappedFile.GetLockState(fd) == UnixMemoryMappedFile.LockState.Abandoned) // flock(LOCK_EX | LOCK_NB) == 0
                     deleteFile(file); // full path, not the bare file name
             }
             finally

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Reloaded.Memory.Buffers.Utilities;
 // ReSharper disable PartialTypeWithSinglePart
 
 namespace Reloaded.Memory.Buffers.Native;
@@ -60,6 +61,23 @@ internal static partial class Posix
     public static extern int lchown(string path, uint owner, uint group);
 #endif
 
+#if NET7_0_OR_GREATER
+    [LibraryImport("libc", SetLastError = true)]
+    public static partial int fchown(int fd, uint owner, uint group);
+#else
+    [DllImport("libc", SetLastError = true)]
+    public static extern int fchown(int fd, uint owner, uint group);
+#endif
+
+    // macOS: fills in information about a process; PROC_PIDTBSDINFO gives a proc_bsdinfo.
+#if NET7_0_OR_GREATER
+    [LibraryImport("libc")]
+    public static unsafe partial int proc_pidinfo(int pid, int flavor, ulong arg, byte* buffer, int bufferSize);
+#else
+    [DllImport("libc")]
+    public static extern unsafe int proc_pidinfo(int pid, int flavor, ulong arg, byte* buffer, int bufferSize);
+#endif
+
     // open is variadic; without O_CREAT no mode is passed, so this declaration is safe on all ABIs.
 #if NET7_0_OR_GREATER
     [LibraryImport("libc", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
@@ -108,4 +126,12 @@ internal static partial class Posix
     public const int LOCK_EX = 2;
     public const int LOCK_NB = 4;
     public const int EINTR = 4; // Same value on Linux and macOS.
+    public const int PROC_PIDTBSDINFO = 3;
+    public const int ProcBsdInfoSize = 136; // sizeof(struct proc_bsdinfo); all of its fields have fixed sizes.
+    public const int ProcBsdInfoStartSecondsOffset = 120; // pbi_start_tvsec, then pbi_start_tvusec, both u64.
+
+    /// <summary>
+    ///     errno from a non-blocking flock on a file someone else holds a lock on (EWOULDBLOCK, which is EAGAIN).
+    /// </summary>
+    public static int EWOULDBLOCK => Polyfills.IsMacOS() ? 35 : 11;
 }
