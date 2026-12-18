@@ -11,6 +11,8 @@ on:
 jobs:
   build:
     strategy:
+      # Report every configuration instead of cancelling the rest when one fails.
+      fail-fast: false
       matrix:
         os:
           - windows-latest
@@ -55,6 +57,10 @@ jobs:
       - name: Build Library
         run: dotnet build -f ${{ matrix.targetFramework }} --arch ${{ matrix.platform }} ./src/Reloaded.Memory.Buffers.Tests/Reloaded.Memory.Buffers.Tests.csproj
       - name: Run Tests
+        # .NET Core 3.1 can't load the ICU on current runner images and aborts the test host; the tests don't
+        # depend on culture data.
+        env:
+          DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: ${{ matrix.targetFramework == 'netcoreapp3.1' && 'true' || 'false' }}
         run: dotnet test -f ${{ matrix.targetFramework }} --arch ${{ matrix.platform }} ./src/Reloaded.Memory.Buffers.Tests/Reloaded.Memory.Buffers.Tests.csproj --collect:"XPlat Code Coverage;" --results-directory "Coverage"
       - name: "Upload Coverage"
         uses: actions/upload-artifact@v4

@@ -23,6 +23,10 @@ jobs:
 
       - id: test-rust
         uses: Reloaded-Project/reloaded-project-configurations-rust/.github/actions/test-and-coverage@v1 # upgrade if needed
+        env:
+          # These actions use sccache-action v0.0.4, which talks to the retired GitHub cache service and
+          # fails every build. Keep sccache on its local disk cache instead.
+          SCCACHE_GHA_ENABLED: "false"
         with:
           rust_project_path: src-rust
           upload_coverage: true
@@ -38,6 +42,10 @@ jobs:
 
       - id: test-rust
         uses: Reloaded-Project/reloaded-project-configurations-rust/.github/actions/test-in-wine@v1 # upgrade if needed
+        env:
+          # These actions use sccache-action v0.0.4, which talks to the retired GitHub cache service and
+          # fails every build. Keep sccache on its local disk cache instead.
+          SCCACHE_GHA_ENABLED: "false"
         with:
           rust_project_path: src-rust
           rust_branch: nightly
@@ -77,6 +85,10 @@ jobs:
           submodules: recursive
       - id: build-libs
         uses: Reloaded-Project/reloaded-project-configurations-rust/.github/actions/build-c-library@v1
+        env:
+          # These actions use sccache-action v0.0.4, which talks to the retired GitHub cache service and
+          # fails every build. Keep sccache on its local disk cache instead.
+          SCCACHE_GHA_ENABLED: "false"
         with:
           rust_project_path: src-rust
           target: ${{ matrix.target }}
@@ -97,6 +109,10 @@ jobs:
           submodules: recursive
       - id: build-libs
         uses: Reloaded-Project/reloaded-project-configurations-rust/.github/actions/build-c-library@v1
+        env:
+          # These actions use sccache-action v0.0.4, which talks to the retired GitHub cache service and
+          # fails every build. Keep sccache on its local disk cache instead.
+          SCCACHE_GHA_ENABLED: "false"
         with:
           rust_project_path: src-rust
           target: ${{ matrix.target }}
@@ -116,6 +132,10 @@ jobs:
           submodules: recursive
       - id: build-libs
         uses: Reloaded-Project/reloaded-project-configurations-rust/.github/actions/build-c-library@v1
+        env:
+          # These actions use sccache-action v0.0.4, which talks to the retired GitHub cache service and
+          # fails every build. Keep sccache on its local disk cache instead.
+          SCCACHE_GHA_ENABLED: "false"
         with:
           rust_project_path: src-rust
           target: ${{ matrix.target }}
@@ -130,6 +150,10 @@ jobs:
 
       - name: Generate C++ bindings
         uses: Reloaded-Project/reloaded-project-configurations-rust/.github/actions/generate-bindings@v1
+        env:
+          # These actions use sccache-action v0.0.4, which talks to the retired GitHub cache service and
+          # fails every build. Keep sccache on its local disk cache instead.
+          SCCACHE_GHA_ENABLED: "false"
         with:
           rust_project_path: src-rust
           config_file: cbindgen_cpp.toml
@@ -137,6 +161,10 @@ jobs:
   
       - name: Generate C bindings
         uses: Reloaded-Project/reloaded-project-configurations-rust/.github/actions/generate-bindings@v1
+        env:
+          # These actions use sccache-action v0.0.4, which talks to the retired GitHub cache service and
+          # fails every build. Keep sccache on its local disk cache instead.
+          SCCACHE_GHA_ENABLED: "false"
         with:
           rust_project_path: src-rust
           config_file: cbindgen_c.toml
@@ -178,6 +206,10 @@ jobs:
 
       - name: Publish to crates.io
         uses: Reloaded-Project/reloaded-project-configurations-rust/.github/actions/publish-crate@v1
+        env:
+          # These actions use sccache-action v0.0.4, which talks to the retired GitHub cache service and
+          # fails every build. Keep sccache on its local disk cache instead.
+          SCCACHE_GHA_ENABLED: "false"
         with:
           rust_project_path: src-rust
           token: ${{ secrets.CRATES_IO_TOKEN }}
